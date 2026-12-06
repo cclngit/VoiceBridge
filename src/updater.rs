@@ -2,7 +2,10 @@
 //!
 //! Only public release metadata and the installer are downloaded: no audio, text,
 //! configuration or identifier ever leaves the machine. The installer is verified
-//! against the release's `SHA256SUMS.txt` before it is launched.
+//! against the release's `SHA256SUMS.txt` before it is launched, and that list is
+//! only trusted when `SHA256SUMS.txt.sig` is a valid Ed25519 signature from the
+//! release key (public half embedded below): a release replaced by someone without
+//! that key is refused.
 
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -14,6 +17,12 @@ use std::time::Duration;
 
 pub const REPO: &str = "cclngit/VoiceBridge";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Public half (hex, Ed25519) of the key that signs `SHA256SUMS.txt` in CI. The
+/// private half is the `UPDATE_SIGNING_KEY` secret: see docs/RELEASING.md.
+const UPDATE_PUBLIC_KEY_HEX: &str = include_str!("../packaging/update_signing_key.pub");
+const SUMS_NAME: &str = "SHA256SUMS.txt";
+const SUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
 
 /// A newer release that can be installed on this platform.
 #[derive(Debug, Clone)]
@@ -115,18 +124,19 @@ pub async fn check_latest() -> Result<Option<UpdateInfo>, String> {
     let sums = release
         .assets
         .iter()
-        .find(|a| a.name == "SHA256SUMS.txt")
+        .find(|a| a.name == SUMS_NAME)
         .ok_or("La release ne publie pas SHA256SUMS.txt : mise à jour refusée.")?;
+    let sums_sig = release
+        .assets
+        .iter()
+        .find(|a| a.name == SUMS_SIG_NAME)
+        .ok_or("La release n'est pas signée : mise à jour refusée.")?;
 
-    let sums_text = client
-        .get(&sums.browser_download_url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("SHA256SUMS.txt : {e}"))?
-        .text()
-        .await
-        .map_err(|e| format!("SHA256SUMS.txt : {e}"))?;
+    let sums_bytes = fetch_small(&client, &sums.browser_download_url, SUMS_NAME).await?;
+    let sig_bytes = fetch_small(&client, &sums_sig.browser_download_url, SUMS_SIG_NAME).await?;
+    // Check the exact bytes that were signed, before trusting any checksum in them.
+    verify_sums_signature(&sums_bytes, &sig_bytes, UPDATE_PUBLIC_KEY_HEX)?;
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
     let sha256 = parse_sha256sums(&sums_text, &asset.name)
         .ok_or_else(|| format!("Empreinte SHA-256 absente pour {}.", asset.name))?;
 
@@ -137,6 +147,47 @@ pub async fn check_latest() -> Result<Option<UpdateInfo>, String> {
         asset_url: asset.browser_download_url.clone(),
         sha256,
     }))
+}
+
+/// Downloads a small release file (checksum list, signature).
+async fn fetch_small(client: &reqwest::Client, url: &str, name: &str) -> Result<Vec<u8>, String> {
+    let bytes = client
+        .get(url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("{name} : {e}"))?
+        .bytes()
+        .await
+        .map_err(|e| format!("{name} : {e}"))?;
+    if bytes.len() > 64 * 1024 {
+        return Err(format!("{name} : fichier inattendu, mise à jour refusée."));
+    }
+    Ok(bytes.to_vec())
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| text.get(i..i + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()))
+        .collect()
+}
+
+/// Whether `signature` is the release key's Ed25519 signature of `sums`.
+fn verify_sums_signature(sums: &[u8], signature: &[u8], public_key_hex: &str) -> Result<(), String> {
+    let key = decode_hex(public_key_hex)
+        .filter(|k| k.len() == 32)
+        .ok_or("Clé de vérification des mises à jour invalide : mise à jour refusée.")?;
+    if signature.len() != 64 {
+        return Err("Signature de la mise à jour illisible : mise à jour refusée.".into());
+    }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key)
+        .verify(sums, signature)
+        .map_err(|_| "Signature de la mise à jour incorrecte : mise à jour refusée.".to_string())
 }
 
 /// Finds `name`'s hash in `sha256sum` output (`<hex>  <name>` or `<hex> *<name>`).
@@ -267,6 +318,50 @@ mod tests {
         assert!(!is_newer("garbage", "0.3.0"));
         assert_eq!(parse_version("v1.2.3-beta"), Some((1, 2, 3)));
         assert_eq!(parse_version("1.2"), None);
+    }
+
+    // Made with `openssl genpkey -algorithm ed25519` and `openssl pkeyutl -sign -rawin`,
+    // exactly like the release job: proves CI signatures verify in the app.
+    const OPENSSL_PUB: &str = "30bde8bf6228379a80b2f5099c720da80a75834a2cb58f5d5a58d65f478099c0";
+    const OPENSSL_SIG: &str = "e5c25d06360a30e3a9614964615d336415da350a5914ecb8aab8f52d26cd70d3cd9a3970568ce215a2e584470999d35d0aa7ab47f74f9f2ef172f32321125c02";
+    const OPENSSL_SUMS: &[u8] = b"abc123  VoiceBridge-windows-x86_64-setup-v9.9.9.exe\n";
+
+    #[test]
+    fn signature_made_by_the_release_job_is_accepted() {
+        let sig = decode_hex(OPENSSL_SIG).unwrap();
+        assert_eq!(verify_sums_signature(OPENSSL_SUMS, &sig, OPENSSL_PUB), Ok(()));
+    }
+
+    #[test]
+    fn tampered_or_unsigned_lists_are_refused() {
+        let sig = decode_hex(OPENSSL_SIG).unwrap();
+        let mut tampered = OPENSSL_SUMS.to_vec();
+        tampered[0] = b'f';
+        assert!(verify_sums_signature(&tampered, &sig, OPENSSL_PUB).is_err(), "changed checksum");
+        assert!(verify_sums_signature(OPENSSL_SUMS, &sig[..63], OPENSSL_PUB).is_err(), "truncated signature");
+        assert!(verify_sums_signature(OPENSSL_SUMS, &[], OPENSSL_PUB).is_err(), "no signature");
+        // Signed by another key (here: the real release key's list check fails).
+        assert!(verify_sums_signature(OPENSSL_SUMS, &sig, UPDATE_PUBLIC_KEY_HEX).is_err(), "other key");
+        assert!(verify_sums_signature(OPENSSL_SUMS, &sig, "zz").is_err(), "bad key");
+    }
+
+    #[test]
+    fn signatures_from_any_ed25519_signer_round_trip() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let public_hex: String = pair.public_key().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let sums = b"0000  VoiceBridge-macos-universal-v1.0.0.dmg\n";
+        let sig = pair.sign(sums);
+        assert_eq!(verify_sums_signature(sums, sig.as_ref(), &public_hex), Ok(()));
+    }
+
+    #[test]
+    fn embedded_release_key_is_valid() {
+        let key = decode_hex(UPDATE_PUBLIC_KEY_HEX).expect("hex");
+        assert_eq!(key.len(), 32);
+        assert_eq!(decode_hex("0aFF"), Some(vec![0x0a, 0xff]));
+        assert_eq!(decode_hex("abc"), None);
+        assert_eq!(decode_hex("é1"), None);
     }
 
     #[test]

@@ -6,8 +6,8 @@ use crate::pipeline::{start_streaming_worker, StreamingKind};
 use crate::server::AppState;
 use crate::stt::downloader::{download_model_files, finish_download, try_begin_download};
 use crate::stt::models::{
-    find_model, is_model_installed, ModelMetadata, ENGINE_HIBIKI, ENGINE_KYUTAI, ENGINE_MADLAD,
-    ENGINE_REMOTE, ENGINE_WHISPER, KIND_TRANSLATION,
+    find_model, is_live_engine, is_model_installed, ModelMetadata, ENGINE_HIBIKI, ENGINE_KYUTAI,
+    ENGINE_MADLAD, ENGINE_REMOTE, ENGINE_WHISPER, KIND_TRANSLATION,
 };
 use serde::Serialize;
 use std::time::Duration;
@@ -113,6 +113,21 @@ impl AppState {
         }
     }
 
+    /// Unload Whisper while a live model runs (frees several GB of VRAM).
+    async fn release_whisper(&self) {
+        let whisper = self.whisper_engine.clone();
+        let _ = tokio::task::spawn_blocking(move || whisper.blocking_lock().release()).await;
+    }
+
+    /// Load Whisper back (after a live model stopped). Returns the error, if any.
+    async fn reload_whisper(&self) -> Result<(), String> {
+        let whisper = self.whisper_engine.clone();
+        tokio::task::spawn_blocking(move || whisper.blocking_lock().ensure_loaded().map_err(|e| e.to_string()))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r)
+    }
+
     async fn activate_whisper(&self, meta: &ModelMetadata) -> ActivationOutcome {
         let (use_gpu, backend, dev, flash, lang) = {
             let cfg = self.config.read().await;
@@ -176,6 +191,8 @@ impl AppState {
 
         self.stop_streaming_worker().await;
         self.set_engine_message(format!("Chargement de {}...", meta.name));
+        // Free Whisper's memory before loading the live model: lower peak VRAM.
+        self.release_whisper().await;
         match start_streaming_worker(self.clone(), kind, meta.default_model_name.clone(), use_gpu, dev).await {
             Ok(worker) => {
                 let device = worker.device_label.clone();
@@ -200,7 +217,17 @@ impl AppState {
                 msg.push_str(&note);
                 ActivationOutcome::ready(&meta.id, msg)
             }
-            Err(e) => ActivationOutcome::error(&meta.id, format!("Impossible de charger {} : {e}", meta.name)),
+            Err(e) => {
+                let msg = format!("Impossible de charger {} : {e}", meta.name);
+                if is_live_engine(&self.config.read().await.stt.engine_type) {
+                    // The previous live model was stopped above: do not leave the app deaf.
+                    self.fallback_to_whisper(&msg).await;
+                } else if let Err(reload) = self.reload_whisper().await {
+                    // Still in Whisper mode (the switch did not happen): bring it back now.
+                    tracing::error!("Rechargement de Whisper impossible : {reload}");
+                }
+                ActivationOutcome::error(&meta.id, msg)
+            }
         }
     }
 
@@ -398,7 +425,7 @@ impl AppState {
             let cfg = self.config.read().await;
             (cfg.stt.engine_type.clone(), cfg.stt.model_id.clone())
         };
-        if (engine == ENGINE_KYUTAI || engine == ENGINE_HIBIKI)
+        if is_live_engine(&engine)
             && let Some(meta) = find_model(&model_id)
         {
             let outcome = self.activate_installed(&meta).await;
@@ -472,14 +499,14 @@ impl AppState {
             let cfg = self.config.read().await;
             (cfg.stt.engine_type.clone(), cfg.stt.model_id.clone(), cfg.translation.engine.clone())
         };
-        if engine == ENGINE_KYUTAI || engine == ENGINE_HIBIKI {
+        if is_live_engine(&engine) {
             match find_model(&model_id).filter(is_model_installed) {
                 Some(meta) => {
                     let outcome = self.activate_installed(&meta).await;
-                    if !outcome.success {
-                        self.fallback_to_whisper(&outcome.message).await;
-                    } else {
+                    if outcome.success {
                         self.set_engine_message(outcome.message);
+                    } else if is_live_engine(&self.config.read().await.stt.engine_type) {
+                        self.fallback_to_whisper(&outcome.message).await;
                     }
                 }
                 None => self.fallback_to_whisper("modèle de streaming non installé").await,
@@ -515,6 +542,12 @@ impl AppState {
         }
         drop(cfg);
         self.persist_config().await;
-        self.set_engine_message(format!("Moteur de streaming indisponible ({reason}) : Whisper local actif."));
+        // Whisper was unloaded while the live model ran.
+        match self.reload_whisper().await {
+            Ok(()) => self.set_engine_message(format!("Moteur de streaming indisponible ({reason}) : Whisper local actif.")),
+            Err(e) => self.set_engine_message(format!(
+                "Moteur de streaming indisponible ({reason}) et Whisper n'a pas pu être chargé ({e}). Choisissez un modèle dans l'onglet Modèles."
+            )),
+        }
     }
 }

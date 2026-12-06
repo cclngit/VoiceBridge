@@ -24,7 +24,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use stt::models::{find_model_by_path, get_available_models, is_model_installed, ENGINE_WHISPER};
+use stt::models::{find_model_by_path, get_available_models, is_live_engine, is_model_installed, ENGINE_WHISPER};
 use stt::WhisperEngine;
 use tokio::sync::{broadcast, mpsc, watch};
 use translate::TranslationService;
@@ -404,7 +404,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 config.stt.flash_attn,
             )
         };
-        let engine = if whisper_present {
+        // A live model (Kyutai / Hibiki) is restored below: Whisper stays unloaded and
+        // is only loaded if that model fails (no wasted VRAM or startup time).
+        let live_at_startup = is_live_engine(&config.stt.engine_type);
+        let engine = if whisper_present && !live_at_startup {
             match WhisperEngine::new_with_gpu_options(
                 &whisper_path,
                 &config.stt.language,

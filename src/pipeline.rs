@@ -17,7 +17,7 @@
 use crate::audio::{AudioChunk, StreamingResampler};
 use crate::config::{AudioConfig, MAIN_SOURCE_ID};
 use crate::server::{AppState, PipelineEvent};
-use crate::stt::models::{ENGINE_HIBIKI, ENGINE_KYUTAI, ENGINE_WHISPER};
+use crate::stt::models::{is_live_engine, ENGINE_HIBIKI, ENGINE_KYUTAI, ENGINE_WHISPER};
 use crate::vad::SpeechSegmenter;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -193,6 +193,11 @@ async fn segment_worker(state: AppState, mut rx: mpsc::Receiver<Segment>) {
             break;
         }
         let cfg = state.config.read().await.clone();
+        if is_live_engine(&cfg.stt.engine_type) {
+            // Sentences queued before switching to a live model: the live model already
+            // heard them, and Whisper is unloaded in this mode.
+            continue;
+        }
         let language = effective_source_lang(&cfg);
 
         let result = if cfg.stt.engine_type == ENGINE_WHISPER {
@@ -243,6 +248,8 @@ async fn transcribe_whisper(
     let language = language.to_string();
     tokio::task::spawn_blocking(move || {
         let mut engine = whisper.blocking_lock();
+        // Released while a live model was active: load it back on first use.
+        engine.ensure_loaded().map_err(|e| format!("Whisper indisponible : {e}"))?;
         engine
             .transcribe(&segment, Some(&language), false)
             .map_err(|e| e.to_string())

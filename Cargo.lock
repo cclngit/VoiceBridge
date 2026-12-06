@@ -18,6 +18,7 @@ dependencies = [
  "gpui-kit",
  "moshi",
  "reqwest",
+ "ring",
  "rubato",
  "serde",
  "serde_json",
