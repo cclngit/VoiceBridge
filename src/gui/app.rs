@@ -8,20 +8,21 @@ use gpui_kit::component::{
     h_flex, v_flex,
     notification::Notification,
     scroll::ScrollableElement as _,
+    tooltip::Tooltip,
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
 };
 use gpui_kit::{
-    div, hsla, img, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px,
-    relative, size, App, AppContext as _, ClickEvent, ClipboardItem, Context, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Rgba,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowBounds,
+    anchored, deferred, div, img, prelude::FluentBuilder as _, px, relative, size, AnyElement, App,
+    AppContext as _, BoxShadow, ClickEvent, ClipboardItem, Context, Div, ElementId, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, MouseDownEvent, ParentElement as _, Render, Rgba,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, WindowBounds,
     WindowOptions,
 };
 
 use crate::audio::AudioDeviceManager;
 use crate::server::{AppState, PipelineEvent};
 use crate::stt::models::{
-    ENGINE_HIBIKI, ENGINE_KYUTAI, ENGINE_REMOTE, ENGINE_WHISPER, KIND_SPEECH_TRANSLATION, KIND_TRANSLATION,
+    ENGINE_HIBIKI, ENGINE_KYUTAI, ENGINE_REMOTE, ENGINE_WHISPER, KIND_TRANSLATION, KYUTAI_STT_MODEL_ID,
 };
 use crate::stt::{get_available_models, is_model_installed, list_gpu_devices, GpuDeviceInfo, ModelMetadata};
 use crate::translate::engine::{ENGINE_LOCAL_LLM, ENGINE_MADLAD, ENGINE_OFF};
@@ -36,23 +37,31 @@ const fn rgba_hex(hex: u32) -> Rgba {
     Rgba { r, g, b, a: 1.0 }
 }
 
-const BG_MAIN: Rgba = rgba_hex(0x0e0e11);
-const BG_PANEL: Rgba = rgba_hex(0x121215);
-const BG_CARD: Rgba = rgba_hex(0x151518);
-const BG_CARD_HOVER: Rgba = rgba_hex(0x1c1c20);
-const BORDER_DARK: Rgba = rgba_hex(0x26262c);
-const BORDER_SUBTLE: Rgba = rgba_hex(0x1f1f24);
+// Essence palette: paper, ink, one blue, one red.
+const PAPER: Rgba = rgba_hex(0xF4F1EA);
+const INK: Rgba = rgba_hex(0x1A1A1A);
+const GREY: Rgba = rgba_hex(0xC6C6C6);
+const GREY_DARK: Rgba = rgba_hex(0x9A9A9A);
+const BLUE: Rgba = rgba_hex(0x2647D9);
+const BLUE_DARK: Rgba = rgba_hex(0x1C36A8);
+const BLUE_TINT: Rgba = rgba_hex(0xE3E8FB);
+const RED: Rgba = rgba_hex(0xE5432F);
+const WHITE: Rgba = rgba_hex(0xFFFFFF);
+const TRANSPARENT: Rgba = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
 
-const TEXT_MAIN: Rgba = rgba_hex(0xffffff);
-const TEXT_BODY: Rgba = rgba_hex(0xd4d4d4);
-const TEXT_MUTED: Rgba = rgba_hex(0x888894);
-const TEXT_DIM: Rgba = rgba_hex(0x555562);
+const TEXT_MUTED: Rgba = rgba_hex(0x5E5E5E);
+const TEXT_DIM: Rgba = rgba_hex(0x8A8A8A);
 
-const ACCENT_CYAN: Rgba = rgba_hex(0x38bdf8);
-const ACCENT_GREEN: Rgba = rgba_hex(0x22c55e);
-const ACCENT_RED: Rgba = rgba_hex(0xef4444);
-const ACCENT_MAGENTA: Rgba = rgba_hex(0xd946ef);
-const ACCENT_YELLOW: Rgba = rgba_hex(0xedff00);
+// Older names still used by the update chip.
+const BG_CARD: Rgba = WHITE;
+const BG_CARD_HOVER: Rgba = PAPER;
+const BORDER_DARK: Rgba = INK;
+const TEXT_MAIN: Rgba = INK;
+const TEXT_BODY: Rgba = INK;
+const ACCENT_CYAN: Rgba = BLUE;
+const ACCENT_GREEN: Rgba = INK;
+const ACCENT_RED: Rgba = RED;
+const ACCENT_YELLOW: Rgba = BLUE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GuiTab {
@@ -115,6 +124,7 @@ pub struct VoiceBridgeApp {
     active_model_id: String,
     active_engine: String,
     api_url_input: String,
+    #[allow(dead_code)]
     api_key_input: String,
     local_server_status: String,
 
@@ -141,6 +151,12 @@ pub struct VoiceBridgeApp {
     // Application update (GitHub Releases)
     update_state: UpdateUi,
     update_progress: Arc<AtomicU8>,
+
+    // UI-only state for the redesigned settings
+    open_menu: Option<&'static str>,
+    advanced_tab: Option<GuiTab>,
+    whisper_choice: String,
+    hibiki_choice: String,
 }
 
 impl VoiceBridgeApp {
@@ -180,6 +196,17 @@ impl VoiceBridgeApp {
             initial_cfg.translation.source_lang.clone()
         };
         let init_tgt = initial_cfg.translation.target_lang.clone();
+
+        let whisper_choice = if WHISPER_CHOICES.iter().any(|(id, _, _)| *id == active_model_id) {
+            active_model_id.clone()
+        } else {
+            "whisper_turbo_q5".to_string()
+        };
+        let hibiki_choice = if HIBIKI_CHOICES.iter().any(|(id, _, _)| *id == active_model_id) {
+            active_model_id.clone()
+        } else {
+            crate::stt::models::HIBIKI_1B_MODEL_ID.to_string()
+        };
 
         let mut app = Self {
             focus_handle: cx.focus_handle(),
@@ -226,6 +253,10 @@ impl VoiceBridgeApp {
             engine_message: String::new(),
             update_state: UpdateUi::Checking,
             update_progress: Arc::new(AtomicU8::new(0)),
+            open_menu: None,
+            advanced_tab: None,
+            whisper_choice,
+            hibiki_choice,
         };
         app.check_for_updates(cx);
 
@@ -437,9 +468,8 @@ impl VoiceBridgeApp {
             .items_center()
             .px_3()
             .py_1()
-            .rounded(px(9999.))
             .bg(if install { BG_CARD_HOVER } else { BG_CARD })
-            .border_1()
+            .border_2()
             .border_color(if install { ACCENT_YELLOW } else { BORDER_DARK })
             .when(clickable, |el| {
                 el.cursor_pointer()
@@ -454,7 +484,7 @@ impl VoiceBridgeApp {
                         }
                     }))
             })
-            .child(div().size(px(8.)).rounded_full().bg(dot))
+            .child(div().size(px(8.)).bg(dot))
             .child(
                 div()
                     .text_xs()
@@ -725,6 +755,7 @@ impl VoiceBridgeApp {
     }
 
     // Switch to a local Speaches / faster-whisper server
+    #[allow(dead_code)]
     fn switch_remote_asr(&mut self, url: String, key: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(e) = crate::netpolicy::ensure_local_endpoint(&url) {
             window.push_notification(Notification::error(e), cx);
@@ -756,6 +787,7 @@ impl VoiceBridgeApp {
     }
 
     // Test Server Connection
+    #[allow(dead_code)]
     fn test_server_connection(&mut self, url: String, key: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let client = crate::stt::RemoteAsrClient::new();
         let url_clone = url.clone();
@@ -778,6 +810,7 @@ impl VoiceBridgeApp {
     }
 
     // Start Python Local Server in background
+    #[allow(dead_code)]
     fn start_local_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_local_asr_server("Systran/faster-whisper-base", cx);
         window.push_notification(
@@ -806,122 +839,251 @@ impl VoiceBridgeApp {
     }
 
     // ═══════════════════════════════════════════════════════════════
+    // SHARED UI PIECES
+    // ═══════════════════════════════════════════════════════════════
+    fn mono(&self, cx: &Context<Self>) -> SharedString {
+        cx.theme().mono_font_family.clone()
+    }
+
+    fn model_meta(&self, id: &str) -> Option<&ModelMetadata> {
+        self.models_catalog.iter().find(|m| m.id == id)
+    }
+
+    fn is_model_active(&self, meta: &ModelMetadata) -> bool {
+        if meta.kind == KIND_TRANSLATION {
+            self.translation_engine == ENGINE_MADLAD
+        } else {
+            self.active_model_id == meta.id && self.active_engine == meta.default_engine
+        }
+    }
+
+    /// Plain-language name of the current listening mode.
+    fn mode_label(&self) -> &'static str {
+        match self.active_engine.as_str() {
+            e if e == ENGINE_KYUTAI => "Temps réel",
+            e if e == ENGINE_HIBIKI => "Traduction simultanée",
+            e if e == ENGINE_REMOTE => "Serveur local",
+            _ => "Haute précision",
+        }
+    }
+
+    fn gpu_in_use(&self) -> bool {
+        self.use_gpu && crate::stt::has_compiled_gpu_backend()
+    }
+
+    fn close_menu_listener(
+        &self,
+        key: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+            if this.open_menu == Some(key) {
+                this.open_menu = None;
+                cx.notify();
+            }
+        })
+    }
+
+    /// A select box that opens a floating list under itself.
+    fn render_dropdown(
+        &self,
+        key: &'static str,
+        label: String,
+        items: Vec<MenuItem>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let open = self.open_menu == Some(key);
+        let mono = self.mono(cx);
+        let close = self.close_menu_listener(key, cx);
+
+        v_flex()
+            .min_w(px(190.))
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("select-{key}")))
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_1p5()
+                    .bg(WHITE)
+                    .border_2()
+                    .border_color(if open { BLUE } else { INK })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.open_menu = Some(key);
+                        cx.notify();
+                    }))
+                    .child(div().text_sm().font_medium().text_color(INK).child(label))
+                    .child(div().text_xs().text_color(INK).child(if open { "▴" } else { "▾" })),
+            )
+            .when(open, |this| {
+                this.child(
+                    deferred(
+                        anchored().snap_to_window_with_margin(px(8.)).child(
+                            v_flex()
+                                .occlude()
+                                .mt_1()
+                                .min_w(px(280.))
+                                .p_1()
+                                .gap_0p5()
+                                .bg(WHITE)
+                                .border_2()
+                                .border_color(INK)
+                                .shadow(hard_shadow(4.))
+                                .on_mouse_down_out(close)
+                                .children(items.into_iter().map(|item| {
+                                    let sel = item.selected;
+                                    h_flex()
+                                        .id(SharedString::from(format!("menu-{key}-{}", item.id)))
+                                        .items_center()
+                                        .gap_2()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .cursor_pointer()
+                                        .bg(if sel { BLUE_TINT } else { WHITE })
+                                        .hover(|s| s.bg(if sel { BLUE_TINT } else { PAPER }))
+                                        .on_click(item.on_pick)
+                                        .child(
+                                            div()
+                                                .w(px(14.))
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(BLUE)
+                                                .child(if sel { "✓" } else { "" }),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .text_color(if sel { BLUE } else { INK })
+                                                        .child(item.title),
+                                                )
+                                                .when(!item.hint.is_empty(), |el| {
+                                                    el.child(div().text_xs().text_color(TEXT_MUTED).child(item.hint))
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(mono.clone())
+                                                .text_color(TEXT_MUTED)
+                                                .child(item.right),
+                                        )
+                                })),
+                        ),
+                    )
+                    .with_priority(1),
+                )
+            })
+    }
+
+    fn render_back_header(&self, title: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                div()
+                    .id("btn-back")
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(BLUE)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.advanced_tab = None;
+                        cx.notify();
+                    }))
+                    .child("‹ Retour"),
+            )
+            .child(div().text_sm().text_color(TEXT_DIM).child("·"))
+            .child(div().text_sm().text_color(TEXT_MUTED).child(format!("{title} — paramètres avancés")))
+    }
+
+    fn render_advanced_row(&self, tab: GuiTab, hint: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .id("btn-advanced")
+            .w_full()
+            .justify_between()
+            .items_center()
+            .px_5()
+            .py_4()
+            .border_2()
+            .border_dashed()
+            .border_color(GREY_DARK)
+            .cursor_pointer()
+            .hover(|s| s.bg(WHITE))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.advanced_tab = Some(tab);
+                this.open_menu = None;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(div().text_sm().font_semibold().text_color(INK).child("Paramètres avancés"))
+                    .child(div().text_xs().text_color(TEXT_MUTED).child(hint)),
+            )
+            .child(div().text_base().text_color(INK).child("›"))
+    }
+
+    // ═══════════════════════════════════════════════════════════════
     // RENDER: TOP TITLEBAR
     // ═══════════════════════════════════════════════════════════════
     fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_engine_label = if self.active_engine == ENGINE_REMOTE {
-            let model_title = crate::stt::find_model(&self.active_model_id)
-                .map(|m| m.name)
-                .unwrap_or_else(|| self.active_model_id.clone());
-            if model_title.is_empty() {
-                "Serveur ASR Distant".to_string()
-            } else {
-                format!("Serveur ASR ({})", model_title)
-            }
-        } else {
-            crate::stt::find_model(&self.active_model_id)
-                .map(|m| m.name)
-                .unwrap_or_else(|| "Whisper Local".to_string())
-        };
-        let hw_label = crate::stt::active_hardware_summary(
-            self.use_gpu,
-            &self.gpu_backend,
-            self.gpu_device,
+        let engine_label = format!(
+            "{} · {}",
+            self.mode_label(),
+            if self.gpu_in_use() { "Carte graphique" } else { "Processeur" }
         );
 
-        TitleBar::new().child(
-            h_flex()
-                .size_full()
-                .items_center()
-                .justify_between()
-                .px_4()
-                .bg(BG_MAIN)
-                .child(
-                    // App Branding
-                    h_flex()
-                        .gap_2p5()
-                        .items_center()
-                        .child(
-                            img("docs/logo.png")
-                                .size(px(24.))
-                                .rounded(px(6.))
-                        )
-                        .child(
-                            div()
-                                .text_base()
-                                .font_semibold()
-                                .text_color(TEXT_MAIN)
-                                .child("VoiceBridge Pro"),
-                        ),
-                )
-                .child(
-                    // Center Engine Chip
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(ACCENT_GREEN),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(TEXT_BODY)
-                                .child(format!("{}  /  {}", hw_label, active_engine_label)),
-                        ),
-                )
-                .child(
-                    // Right OBS Chip & Settings Icon
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .child(self.render_update_chip(cx))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .px_3()
-                                .py_1()
-                                .rounded(px(9999.))
-                                .bg(BG_CARD)
-                                .border_1()
-                                .border_color(BORDER_DARK)
-                                .child(
-                                    div()
-                                        .size(px(8.))
-                                        .rounded_full()
-                                        .bg(ACCENT_CYAN),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(TEXT_BODY)
-                                        .child("OBS Live"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("btn-settings")
-                                .p_1p5()
-                                .rounded(px(8.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(BG_CARD_HOVER))
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.active_tab = GuiTab::Modeles;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    Icon::new(IconName::Settings)
-                                        .small()
-                                        .text_color(TEXT_MUTED),
-                                ),
-                        ),
-                ),
-        )
+        TitleBar::new()
+            .bg(BLUE)
+            .border_b_2()
+            .border_color(INK)
+            .child(
+                h_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .child(
+                        h_flex()
+                            .gap_2p5()
+                            .items_center()
+                            .child(img("docs/logo.png").size(px(22.)))
+                            .child(div().text_base().font_semibold().text_color(WHITE).child("VoiceBridge")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().size(px(6.)).bg(WHITE))
+                            .child(div().text_xs().font_medium().text_color(WHITE).child(engine_label)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(self.render_update_chip(cx))
+                            .child(
+                                div()
+                                    .id("btn-settings")
+                                    .p_1()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(BLUE_DARK))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.active_tab = GuiTab::Modeles;
+                                        this.advanced_tab = Some(GuiTab::Modeles);
+                                        cx.notify();
+                                    }))
+                                    .child(Icon::new(IconName::Settings).small().text_color(WHITE)),
+                            ),
+                    ),
+            )
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -930,13 +1092,13 @@ impl VoiceBridgeApp {
     fn render_action_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_rec = self.is_recording;
         let vol = (self.current_volume * 100.0).clamp(0.0, 100.0);
-
-        // Compute equalizer heights based on live RMS volume
-        let h1 = 4.0 + (vol * 0.12).min(10.0);
-        let h2 = 6.0 + (vol * 0.16).min(12.0);
-        let h3 = 8.0 + (vol * 0.20).min(14.0);
-        let h4 = 5.0 + (vol * 0.14).min(11.0);
-        let h5 = 7.0 + (vol * 0.18).min(13.0);
+        let heights = [
+            4.0 + (vol * 0.12).min(10.0),
+            6.0 + (vol * 0.16).min(12.0),
+            8.0 + (vol * 0.20).min(14.0),
+            5.0 + (vol * 0.14).min(11.0),
+            7.0 + (vol * 0.18).min(13.0),
+        ];
 
         h_flex()
             .w_full()
@@ -944,29 +1106,23 @@ impl VoiceBridgeApp {
             .justify_between()
             .px_6()
             .py_3()
-            .bg(BG_PANEL)
-            .border_b_1()
-            .border_color(BORDER_SUBTLE)
+            .bg(PAPER)
+            .border_b_2()
+            .border_color(INK)
             .child(
-                // Left Mic & Dynamic Equalizer (matches screen.png)
                 h_flex()
                     .gap_3()
                     .items_center()
                     .child(
                         div()
-                            .size(px(40.))
-                            .rounded_full()
-                            .bg(rgba_hex(0x231438))
-                            .border_1()
-                            .border_color(rgba_hex(0x4c1d95))
+                            .size(px(38.))
+                            .bg(WHITE)
+                            .border_2()
+                            .border_color(INK)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(
-                                Icon::new(IconName::Mic)
-                                    .small()
-                                    .text_color(rgba_hex(0xc084fc)),
-                            ),
+                            .child(Icon::new(IconName::Mic).small().text_color(INK)),
                     )
                     .child(
                         v_flex()
@@ -979,106 +1135,36 @@ impl VoiceBridgeApp {
                                         div()
                                             .text_sm()
                                             .font_semibold()
-                                            .text_color(if is_rec { TEXT_MAIN } else { TEXT_MUTED })
+                                            .text_color(if is_rec { INK } else { TEXT_MUTED })
                                             .child(if is_rec { "Écoute en cours" } else { "En pause" }),
                                     )
-                                    .child(
-                                        div()
-                                            .size(px(6.))
-                                            .rounded_full()
-                                            .bg(if is_rec { ACCENT_CYAN } else { rgba_hex(0x6b7280) }),
-                                    ),
+                                    .child(div().size(px(6.)).bg(if is_rec { BLUE } else { GREY_DARK })),
                             )
                             .child(
-                                // Animated 5-bar equalizer
                                 h_flex()
                                     .items_end()
-                                    .gap_1()
+                                    .gap(px(3.))
                                     .h(px(14.))
-                                    .child(div().w(px(3.)).h(px(h1)).rounded_full().bg(ACCENT_CYAN))
-                                    .child(div().w(px(3.)).h(px(h2)).rounded_full().bg(rgba_hex(0xa855f7)))
-                                    .child(div().w(px(3.)).h(px(h3)).rounded_full().bg(ACCENT_MAGENTA))
-                                    .child(div().w(px(3.)).h(px(h4)).rounded_full().bg(rgba_hex(0x818cf8)))
-                                    .child(div().w(px(3.)).h(px(h5)).rounded_full().bg(ACCENT_GREEN)),
+                                    .children(heights.into_iter().map(|h| {
+                                        div().w(px(3.)).h(px(h)).bg(if is_rec { BLUE } else { GREY_DARK })
+                                    })),
                             ),
                     ),
             )
             .child(
-                // Center Prominent Pill Toggle Button (Arrêter / Démarrer)
-                div()
-                    .id("btn-toggle-rec")
-                    .cursor_pointer()
-                    .on_click(cx.listener(Self::toggle_recording))
-                    .child(if is_rec {
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .px_6()
-                            .py_2()
-                            .rounded(px(9999.))
-                            .bg(rgba_hex(0x1a0f12))
-                            .border_1()
-                            .border_color(rgba_hex(0xdc2626))
-                            .hover(|s| s.bg(rgba_hex(0x2d1217)))
-                            .child(div().size(px(8.)).rounded_full().bg(ACCENT_RED))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(rgba_hex(0xfecaca))
-                                    .child("Arrêter"),
-                            )
-                    } else {
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .px_6()
-                            .py_2()
-                            .rounded(px(9999.))
-                            .bg(rgba_hex(0x0e1f14))
-                            .border_1()
-                            .border_color(rgba_hex(0x16a34a))
-                            .hover(|s| s.bg(rgba_hex(0x153320)))
-                            .child(div().size(px(8.)).rounded_full().bg(ACCENT_GREEN))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(rgba_hex(0xbbf7d0))
-                                    .child("Démarrer"),
-                            )
-                    }),
+                btn(
+                    "btn-toggle-rec",
+                    if is_rec { "Arrêter" } else { "Démarrer l'écoute" },
+                    if is_rec { Btn::Danger } else { Btn::Primary },
+                )
+                .px_6()
+                .on_click(cx.listener(Self::toggle_recording)),
             )
             .child(
-                // Right Lien OBS Copy Button
-                div()
-                    .id("btn-copy-obs")
-                    .cursor_pointer()
-                    .on_click(cx.listener(Self::copy_obs_url))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .px_4()
-                            .py_1p5()
-                            .rounded(px(9999.))
-                            .bg(BG_CARD)
-                            .border_1()
-                            .border_color(BORDER_DARK)
-                            .hover(|s| s.bg(BG_CARD_HOVER))
-                            .child(
-                                Icon::new(IconName::Copy)
-                                    .small()
-                                    .text_color(TEXT_BODY),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(TEXT_BODY)
-                                    .child("Lien OBS"),
-                            ),
-                    ),
+                btn("btn-copy-obs", "Lien OBS", Btn::Ghost)
+                    .child(Icon::new(IconName::Copy).small().text_color(INK))
+                    .flex_row_reverse()
+                    .on_click(cx.listener(Self::copy_obs_url)),
             )
     }
 
@@ -1090,348 +1176,219 @@ impl VoiceBridgeApp {
             (GuiTab::Direct, "Direct"),
             (GuiTab::Modeles, "Modèles"),
             (GuiTab::Langues, "Langues"),
-            (GuiTab::AudioVad, "Audio & VAD"),
+            (GuiTab::AudioVad, "Audio"),
             (GuiTab::Incrustation, "Incrustation"),
         ];
 
-        h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .px_6()
-            .py_3()
-            .bg(BG_MAIN)
-            .child(
-                // Segmented Pill Container
-                h_flex()
-                    .items_center()
-                    .p_1()
-                    .rounded(px(9999.))
-                    .bg(rgba_hex(0x141418))
-                    .border_1()
-                    .border_color(BORDER_DARK)
-                    .children(tabs.into_iter().map(|(tab, label)| {
-                        let is_active = self.active_tab == tab;
-                        div()
-                            .id(SharedString::from(format!("tab-btn-{}", label)))
-                            .cursor_pointer()
-                            .px_4()
-                            .py_1p5()
-                            .rounded(px(9999.))
-                            .font_medium()
-                            .text_sm()
-                            .map(|this| {
-                                if is_active {
-                                    this.bg(rgba_hex(0x26262e)).text_color(TEXT_MAIN)
-                                } else {
-                                    this.text_color(TEXT_MUTED).hover(|s| s.bg(rgba_hex(0x1c1c22)).text_color(TEXT_BODY))
-                                }
-                            })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.active_tab = tab;
-                                cx.notify();
-                            }))
-                            .child(label)
-                    })),
-            )
-            .child(
-                // Right Status Badge
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(ACCENT_GREEN),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(TEXT_MUTED)
-                            .child("Silero VAD · 300ms buffer"),
-                    ),
-            )
+        h_flex().w_full().px_6().pt_4().pb_1().child(
+            h_flex()
+                .items_center()
+                .p_1()
+                .gap_1()
+                .bg(PAPER)
+                .border_2()
+                .border_color(INK)
+                .children(tabs.into_iter().map(|(tab, label)| {
+                    let is_active = self.active_tab == tab;
+                    div()
+                        .id(SharedString::from(format!("tab-btn-{}", label)))
+                        .cursor_pointer()
+                        .px_4()
+                        .py_1()
+                        .text_sm()
+                        .font_medium()
+                        .border_2()
+                        .map(|this| {
+                            if is_active {
+                                this.bg(WHITE).border_color(INK).text_color(INK)
+                            } else {
+                                this.border_color(TRANSPARENT)
+                                    .text_color(TEXT_MUTED)
+                                    .hover(|s| s.text_color(INK))
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.active_tab = tab;
+                            this.advanced_tab = None;
+                            this.open_menu = None;
+                            cx.notify();
+                        }))
+                        .child(label)
+                })),
+        )
     }
 
     // ═══════════════════════════════════════════════════════════════
-    // TAB: DIRECT (LIVE STAGE & HISTORY - SCREENSHOT MATCH)
+    // TAB: DIRECT
     // ═══════════════════════════════════════════════════════════════
+    fn render_live_card(
+        &self,
+        lang: String,
+        title: &'static str,
+        ms: u128,
+        text: String,
+        footer: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mono = self.mono(cx);
+        v_flex()
+            .flex_1()
+            .w(relative(0.5))
+            .min_w_0()
+            .h(px(220.))
+            .overflow_hidden()
+            .bg(WHITE)
+            .border_2()
+            .border_color(INK)
+            .shadow(hard_shadow(4.))
+            .p_5()
+            .justify_between()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().px_2().py_0p5().bg(GREY).text_xs().font_bold().text_color(INK).child(lang))
+                            .child(div().text_sm().text_color(TEXT_MUTED).child(title)),
+                    )
+                    .child(div().text_xs().text_color(TEXT_MUTED).font_family(mono).child(format!("{} ms", ms))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .my_1()
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .font_medium()
+                            .text_color(INK)
+                            .map(|this| {
+                                let len = text.chars().count();
+                                if len > 120 {
+                                    this.text_sm().line_height(px(20.))
+                                } else if len > 60 {
+                                    this.text_base().line_height(px(24.))
+                                } else if len > 30 {
+                                    this.text_lg().line_height(px(28.))
+                                } else {
+                                    this.text_2xl().line_height(px(34.))
+                                }
+                            })
+                            .child(text),
+                    ),
+            )
+            .child(footer)
+    }
+
     fn render_direct_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let count_str = format!("{} entrées", self.history_entries.len());
+        let mono = self.mono(cx);
+
+        let source_footer = v_flex()
+            .w_full()
+            .gap_3()
+            .child(div().w_full().h(px(1.)).bg(GREY))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().size(px(6.)).bg(INK))
+                            .child(div().text_xs().text_color(INK).child(if self.latest_model_used.is_empty() {
+                                "En écoute".to_string()
+                            } else {
+                                self.latest_model_used.clone()
+                            })),
+                    )
+                    .child(div().text_xs().text_color(TEXT_MUTED).child(if self.configured_source_lang == "auto" {
+                        format!("Source : auto ({})", self.latest_source_lang)
+                    } else {
+                        format!("Source : {}", self.configured_source_lang.to_uppercase())
+                    })),
+            )
+            .into_any_element();
+
+        let target_footer = h_flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(TEXT_MUTED)
+                    .child(format!("Cible : {} · OBS synchronisé", self.configured_target_lang.to_uppercase())),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("btn-speak")
+                            .p_1()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(PAPER))
+                            .child(Icon::new(IconName::Volume2).small().text_color(INK)),
+                    )
+                    .child(
+                        div()
+                            .id("btn-copy-trans")
+                            .p_1()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(PAPER))
+                            .on_click(cx.listener(Self::copy_translation))
+                            .child(Icon::new(IconName::Copy).small().text_color(INK)),
+                    ),
+            )
+            .into_any_element();
 
         v_flex()
             .size_full()
-            .gap_4()
+            .gap_5()
             .p_6()
             .child(
-                // Dual Cards Row (Both cards locked to 50% so Card 2 never disappears)
                 h_flex()
                     .w_full()
                     .gap_5()
-                    .child(
-                        // Card 1: Voix captée (Source Speech)
-                        v_flex()
-                            .flex_1()
-                            .w(relative(0.5))
-                            .min_w_0()
-                            .h(px(220.))
-                            .overflow_hidden()
-                            .rounded(px(16.))
-                            .bg(BG_CARD)
-                            .border_1()
-                            .border_color(BORDER_DARK)
-                            .p_5()
-                            .justify_between()
-                            .child(
-                                // Header
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded(px(6.))
-                                                    .bg(rgba_hex(0x26262c))
-                                                    .text_xs()
-                                                    .font_bold()
-                                                    .text_color(rgba_hex(0xe5e2e1))
-                                                    .child(self.latest_source_lang.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(rgba_hex(0xa0a0ab))
-                                                    .child("Voix captée"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(TEXT_DIM)
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .child(format!("{} ms", self.latest_stt_ms)),
-                                    ),
-                            )
-                            .child(
-                                // Text body (Responsive size + vertical scroll if long)
-                                div()
-                                    .flex_1()
-                                    .w_full()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .my_1()
-                                    .overflow_y_scrollbar()
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .whitespace_normal()
-                                            .font_medium()
-                                            .text_color(TEXT_MAIN)
-                                            .map(|this| {
-                                                let len = self.latest_source_text.chars().count();
-                                                if len > 120 {
-                                                    this.text_sm().line_height(px(20.))
-                                                } else if len > 60 {
-                                                    this.text_base().line_height(px(24.))
-                                                } else if len > 30 {
-                                                    this.text_lg().line_height(px(28.))
-                                                } else {
-                                                    this.text_2xl().line_height(px(34.))
-                                                }
-                                            })
-                                            .child(self.latest_source_text.clone()),
-                                    ),
-                            )
-                            .child(
-                                // Divider line & Footer
-                                v_flex()
-                                    .w_full()
-                                    .gap_3()
-                                    .child(div().w_full().h(px(1.)).bg(BORDER_DARK))
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                h_flex()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .child(div().size(px(6.)).rounded_full().bg(ACCENT_GREEN))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(ACCENT_GREEN)
-                                                            .child(if self.latest_model_used.is_empty() {
-                                                                "En écoute".to_string()
-                                                            } else {
-                                                                self.latest_model_used.clone()
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(TEXT_DIM)
-                                                    .child(if self.configured_source_lang == "auto" {
-                                                        format!("Source : Auto ({})", self.latest_source_lang)
-                                                    } else {
-                                                        format!("Source : {}", self.configured_source_lang.to_uppercase())
-                                                    }),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        // Card 2: Traduction instantanée (Gradient Glass Card)
-                        v_flex()
-                            .flex_1()
-                            .w(relative(0.5))
-                            .min_w_0()
-                            .h(px(220.))
-                            .overflow_hidden()
-                            .rounded(px(16.))
-                            .bg(linear_gradient(
-                                135.,
-                                linear_color_stop(hsla(305. / 360., 0.52, 0.22, 0.95), 0.),
-                                linear_color_stop(hsla(188. / 360., 0.65, 0.20, 0.95), 1.),
-                            ))
-                            .border_1()
-                            .border_color(hsla(188. / 360., 0.5, 0.35, 0.45))
-                            .p_5()
-                            .justify_between()
-                            .child(
-                                // Header
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded(px(6.))
-                                                    .bg(rgba_hex(0x26262c))
-                                                    .text_xs()
-                                                    .font_bold()
-                                                    .text_color(rgba_hex(0xe5e2e1))
-                                                    .child(self.latest_target_lang.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(rgba_hex(0xe2e8f0))
-                                                    .child("Traduction instantanée"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgba_hex(0x67e8f9))
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .child(format!("{} ms", self.latest_trans_ms)),
-                                    ),
-                            )
-                            .child(
-                                // Text body (Responsive size + vertical scroll if long)
-                                div()
-                                    .flex_1()
-                                    .w_full()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .my_1()
-                                    .overflow_y_scrollbar()
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .whitespace_normal()
-                                            .font_medium()
-                                            .text_color(TEXT_MAIN)
-                                            .map(|this| {
-                                                let len = self.latest_trans_text.chars().count();
-                                                if len > 120 {
-                                                    this.text_sm().line_height(px(20.))
-                                                } else if len > 60 {
-                                                    this.text_base().line_height(px(24.))
-                                                } else if len > 30 {
-                                                    this.text_lg().line_height(px(28.))
-                                                } else {
-                                                    this.text_2xl().line_height(px(34.))
-                                                }
-                                            })
-                                            .child(self.latest_trans_text.clone()),
-                                    ),
-                            )
-                            .child(
-                                // Footer
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgba_hex(0x94a3b8))
-                                            .child(format!("Cible : {} • OBS synchronisé", self.configured_target_lang.to_uppercase())),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .id("btn-speak")
-                                                    .p_1()
-                                                    .rounded(px(6.))
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(rgba_hex(0x38bdf820)))
-                                                    .child(
-                                                        Icon::new(IconName::Volume2)
-                                                            .small()
-                                                            .text_color(rgba_hex(0xe2e8f0)),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("btn-copy-trans")
-                                                    .p_1()
-                                                    .rounded(px(6.))
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(rgba_hex(0x38bdf820)))
-                                                    .on_click(cx.listener(Self::copy_translation))
-                                                    .child(
-                                                        Icon::new(IconName::Copy)
-                                                            .small()
-                                                            .text_color(rgba_hex(0xe2e8f0)),
-                                                    ),
-                                            ),
-                                    ),
-                            ),
-                    ),
+                    .child(self.render_live_card(
+                        self.latest_source_lang.clone(),
+                        "Voix captée",
+                        self.latest_stt_ms,
+                        self.latest_source_text.clone(),
+                        source_footer,
+                        cx,
+                    ))
+                    .child(self.render_live_card(
+                        self.latest_target_lang.clone(),
+                        "Traduction",
+                        self.latest_trans_ms,
+                        self.latest_trans_text.clone(),
+                        target_footer,
+                        cx,
+                    )),
             )
             .child(
-                // History Section (Historique)
                 v_flex()
                     .flex_1()
                     .min_h(px(200.))
-                    .rounded(px(16.))
-                    .bg(BG_CARD)
-                    .border_1()
-                    .border_color(BORDER_DARK)
+                    .bg(WHITE)
+                    .border_2()
+                    .border_color(INK)
+                    .shadow(hard_shadow(4.))
                     .p_4()
                     .gap_3()
                     .child(
-                        // Historique Header
                         h_flex()
                             .items_center()
                             .justify_between()
@@ -1439,202 +1396,144 @@ impl VoiceBridgeApp {
                                 h_flex()
                                     .gap_3()
                                     .items_center()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(TEXT_MAIN)
-                                            .child("Historique"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2p5()
-                                            .py_0p5()
-                                            .rounded(px(9999.))
-                                            .bg(rgba_hex(0x26262c))
-                                            .text_xs()
-                                            .text_color(rgba_hex(0xa0a0ab))
-                                            .child(count_str),
-                                    ),
+                                    .child(div().text_sm().font_semibold().text_color(INK).child("Historique"))
+                                    .child(div().px_2().py_0p5().bg(GREY).text_xs().text_color(INK).child(count_str)),
                             )
                             .child(
                                 h_flex()
                                     .gap_2()
                                     .items_center()
                                     .child(
-                                        div()
-                                            .id("btn-export-srt")
-                                            .cursor_pointer()
-                                            .px_3()
-                                            .py_1()
-                                            .rounded(px(6.))
-                                            .bg(rgba_hex(0x1f1f24))
-                                            .border_1()
-                                            .border_color(BORDER_DARK)
-                                            .hover(|s| s.bg(BG_CARD_HOVER))
-                                            .on_click(cx.listener(Self::export_srt))
-                                            .child(
-                                                h_flex()
-                                                    .gap_1p5()
-                                                    .items_center()
-                                                    .child(Icon::new(IconName::Download).xsmall().text_color(TEXT_BODY))
-                                                    .child(div().text_xs().font_medium().text_color(TEXT_BODY).child("SRT")),
-                                            ),
+                                        btn_sm("btn-export-srt", "SRT", Btn::Neutral)
+                                            .child(Icon::new(IconName::Download).xsmall().text_color(INK))
+                                            .flex_row_reverse()
+                                            .on_click(cx.listener(Self::export_srt)),
                                     )
-                                    .child(
-                                        div()
-                                            .id("btn-clear-hist")
-                                            .cursor_pointer()
-                                            .px_3()
-                                            .py_1()
-                                            .rounded(px(6.))
-                                            .bg(rgba_hex(0x1f1f24))
-                                            .border_1()
-                                            .border_color(BORDER_DARK)
-                                            .hover(|s| s.bg(BG_CARD_HOVER))
-                                            .on_click(cx.listener(Self::clear_history))
-                                            .child(
-                                                div().text_xs().font_medium().text_color(TEXT_BODY).child("Effacer"),
-                                            ),
-                                    ),
+                                    .child(btn_sm("btn-clear-hist", "Effacer", Btn::Neutral).on_click(cx.listener(Self::clear_history))),
                             ),
                     )
                     .child(
-                        // Scrollable List of History Cards
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .child(
-                                v_flex()
-                                    .size_full()
-                                    .gap_2()
-                                    .overflow_y_scrollbar()
-                                    .when(self.history_entries.is_empty(), |this| {
-                                        this.items_center().justify_center().py_8().child(
-                                            div().text_xs().text_color(TEXT_MUTED).child("Aucune transcription enregistrée pour le moment."),
+                        div().flex_1().min_h_0().child(
+                            v_flex()
+                                .size_full()
+                                .gap_2()
+                                .overflow_y_scrollbar()
+                                .when(self.history_entries.is_empty(), |this| {
+                                    this.items_center().justify_center().py_8().child(
+                                        div().text_xs().text_color(TEXT_MUTED).child("Aucune transcription pour le moment."),
+                                    )
+                                })
+                                .children(self.history_entries.iter().map(|entry| {
+                                    let duration_sec = (entry.total_duration_ms as f64) / 1000.0;
+                                    h_flex()
+                                        .w_full()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap_4()
+                                        .px_4()
+                                        .py_3()
+                                        .bg(PAPER)
+                                        .border_1()
+                                        .border_color(GREY)
+                                        .child(
+                                            div()
+                                                .w(px(68.))
+                                                .flex_shrink_0()
+                                                .pt(px(2.))
+                                                .text_xs()
+                                                .font_family(mono.clone())
+                                                .text_color(TEXT_MUTED)
+                                                .child(entry.timestamp.clone()),
                                         )
-                                    })
-                                    .children(self.history_entries.iter().map(|entry| {
-                                        let duration_sec = (entry.total_duration_ms as f64) / 1000.0;
-                                        h_flex()
-                                            .w_full()
-                                            .items_start()
-                                            .justify_between()
-                                            .gap_4()
-                                            .px_4()
-                                            .py_3()
-                                            .rounded(px(10.))
-                                            .bg(rgba_hex(0x1a1a1e))
-                                            .border_1()
-                                            .border_color(BORDER_SUBTLE)
-                                            .hover(|s| s.bg(rgba_hex(0x202026)))
-                                            .child(
-                                                // Left side: Timestamp (pinned width, top-aligned)
-                                                div()
-                                                    .w(px(68.))
-                                                    .flex_shrink_0()
-                                                    .pt(px(2.))
-                                                    .text_xs()
-                                                    .font_family(cx.theme().mono_font_family.clone())
-                                                    .text_color(TEXT_DIM)
-                                                    .child(entry.timestamp.clone()),
-                                            )
-                                            .child(
-                                                // Middle: Full text (original + translated) with multi-line wrapping
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .w_full()
-                                                            .min_w_0()
-                                                            .whitespace_normal()
-                                                            .text_sm()
-                                                            .font_medium()
-                                                            .text_color(TEXT_MAIN)
-                                                            .line_height(px(20.))
-                                                            .child(entry.original_text.clone()),
-                                                    )
-                                                    .child(
-                                                        h_flex()
-                                                            .w_full()
-                                                            .min_w_0()
-                                                            .items_start()
-                                                            .gap_1p5()
-                                                            .child(
-                                                                div()
-                                                                    .flex_shrink_0()
-                                                                    .pt(px(2.))
-                                                                    .text_xs()
-                                                                    .text_color(ACCENT_CYAN)
-                                                                    .child("→"),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .whitespace_normal()
-                                                                    .text_sm()
-                                                                    .text_color(rgba_hex(0x93c5fd))
-                                                                    .line_height(px(20.))
-                                                                    .child(entry.translated_text.clone()),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(
-                                                // Right side: Duration + status dot (NEVER shrunk or pushed off!)
-                                                h_flex()
-                                                    .flex_shrink_0()
-                                                    .pt(px(2.))
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(TEXT_DIM)
-                                                            .font_family(cx.theme().mono_font_family.clone())
-                                                            .child(format!("{:.1}s", duration_sec)),
-                                                    )
-                                                    .child(div().size(px(6.)).rounded_full().bg(ACCENT_CYAN)),
-                                            )
-                                    })),
-                            ),
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .whitespace_normal()
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(INK)
+                                                        .line_height(px(20.))
+                                                        .child(entry.original_text.clone()),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .items_start()
+                                                        .gap_1p5()
+                                                        .child(div().flex_shrink_0().pt(px(2.)).text_xs().text_color(BLUE).child("→"))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .whitespace_normal()
+                                                                .text_sm()
+                                                                .text_color(BLUE)
+                                                                .line_height(px(20.))
+                                                                .child(entry.translated_text.clone()),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .pt(px(2.))
+                                                .text_xs()
+                                                .text_color(TEXT_MUTED)
+                                                .font_family(mono.clone())
+                                                .child(format!("{:.1}s", duration_sec)),
+                                        )
+                                })),
+                        ),
                     ),
             )
     }
 
     // ═══════════════════════════════════════════════════════════════
-    // TAB: MODÈLES (CATALOG, GPU/CPU HARDWARE & REMOTE SPEACHES)
+    // TAB: MODÈLES
     // ═══════════════════════════════════════════════════════════════
     fn render_modeles_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_hw_summary = crate::stt::active_hardware_summary(
-            self.use_gpu,
-            &self.gpu_backend,
-            self.gpu_device,
-        );
-        let cur_backend = if !self.use_gpu {
-            "cpu".to_string()
-        } else {
-            self.gpu_backend.to_ascii_lowercase()
-        };
-        let cur_dev = self.gpu_device;
-        let cur_flash = self.flash_attn;
-        let cur_threads = self.n_threads;
+        if self.advanced_tab == Some(GuiTab::Modeles) {
+            return self.render_modeles_advanced(cx).into_any_element();
+        }
 
-        #[cfg(target_os = "macos")]
-        let backend_options: &[(&str, &str, &str)] = &[
-            ("auto", "Auto (GPU Recommandé)", "Sélectionne automatiquement Metal GPU"),
-            ("metal", "Apple Metal GPU", "Accélération matérielle unifiée Apple Silicon"),
-            ("cpu", "CPU Uniquement", "Exécution multithread sur processeur"),
+        let modes: [(&str, &str, &str, bool); 3] = [
+            (
+                "realtime",
+                "Temps réel",
+                "Les mots s'affichent pendant que vous parlez.",
+                self.active_engine == ENGINE_KYUTAI,
+            ),
+            (
+                "precise",
+                "Haute précision",
+                "Attend la fin de la phrase, texte plus fiable.",
+                self.active_engine == ENGINE_WHISPER || self.active_engine == ENGINE_REMOTE,
+            ),
+            (
+                "simultaneous",
+                "Traduction simultanée",
+                "Traduit votre voix du français vers l'anglais.",
+                self.active_engine == ENGINE_HIBIKI,
+            ),
         ];
-        #[cfg(not(target_os = "macos"))]
-        let backend_options: &[(&str, &str, &str)] = &[
-            ("auto", "Auto (GPU Recommandé)", "Détecte automatiquement votre GPU NVIDIA / AMD / Intel"),
-            ("vulkan", "Vulkan GPU (NVIDIA / AMD)", "Accélération GPU universelle directe sans CUDA externe"),
-            ("cuda", "NVIDIA CUDA GPU", "Kernels CUDA natifs dédiés aux cartes NVIDIA GeForce / RTX"),
-            ("cpu", "CPU Uniquement", "Force le calcul multithread sur processeur"),
-        ];
+
+        let gpu_available = crate::stt::has_compiled_gpu_backend();
+        let gpu_hint = if !gpu_available {
+            "Non disponible dans cette version".to_string()
+        } else if let Some(gpu) = self.gpu_devices.first() {
+            format!("{} détectée", gpu.description)
+        } else {
+            "Aucune carte graphique détectée".to_string()
+        };
+        let gpu_on = self.gpu_in_use();
+        let (cur_dev, cur_flash, cur_threads) = (self.gpu_device, self.flash_attn, self.n_threads);
 
         v_flex()
             .size_full()
@@ -1642,975 +1541,499 @@ impl VoiceBridgeApp {
             .gap_5()
             .overflow_y_scrollbar()
             .child(
-                // Section 1: Engine Switch Cards
-                v_flex()
-                    .gap_3()
-                    .child(
-                        div().text_base().font_semibold().text_color(TEXT_MAIN).child("Moteur de Reconnaissance Vocale (ASR)"),
-                    )
-                    .child(
-                        h_flex()
-                            .items_stretch()
-                            .gap_4()
-                            .child(
-                                // Whisper Local GPU/CPU Card
-                                v_flex()
-                                    .id("card-whisper-local")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .p_4()
-                                    .rounded(px(12.))
-                                    .border_1()
-                                    .cursor_pointer()
-                                    .map(|this| {
-                                        if self.active_engine == ENGINE_WHISPER {
-                                            this.bg(rgba_hex(0x19221f)).border_color(ACCENT_GREEN)
-                                        } else {
-                                            this.bg(BG_CARD).border_color(BORDER_DARK).hover(|s| s.bg(BG_CARD_HOVER))
-                                        }
-                                    })
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        if this.active_engine != ENGINE_WHISPER {
-                                            let catalog = this.models_catalog.clone();
-                                            if let Some(target) = catalog.iter().find(|m| m.default_engine == ENGINE_WHISPER && is_model_installed(m)) {
-                                                this.activate_local_model(target.clone(), window, cx);
-                                            } else if let Some(target) = catalog.iter().find(|m| m.id == "whisper_turbo_q5") {
-                                                this.activate_local_model(target.clone(), window, cx);
-                                            }
-                                        }
-                                    }))
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_start()
-                                            .gap_2()
-                                            .child(
-                                                div().flex_1().min_w_0().text_sm().font_semibold().text_color(TEXT_MAIN).child(
-                                                    format!("Whisper Local ({})", active_hw_summary),
-                                                ),
-                                            )
-                                            .child(
-                                                if self.active_engine == ENGINE_WHISPER {
-                                                    div().flex_none().px_2().py_0p5().rounded(px(9999.)).bg(rgba_hex(0x166534)).text_xs().text_color(rgba_hex(0xbbf7d0)).child("Actif")
-                                                } else {
-                                                    div().flex_none().px_2().py_0p5().rounded(px(9999.)).bg(rgba_hex(0x26262c)).text_xs().text_color(TEXT_MUTED).child("Cliquer pour activer")
-                                                },
-                                            ),
-                                    )
-                                    .child(
-                                        div().text_xs().text_color(TEXT_MUTED).child("100 % hors-ligne sur GPU (Metal, CUDA, Vulkan) ou CPU multithread."),
-                                    ),
-                            )
-                            .child(
-                                // Speaches / Local Server Card
-                                v_flex()
-                                    .id("card-remote-asr")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .p_4()
-                                    .rounded(px(12.))
-                                    .border_1()
-                                    .cursor_pointer()
-                                    .map(|this| {
-                                        if self.active_engine == ENGINE_REMOTE {
-                                            this.bg(rgba_hex(0x181f28)).border_color(ACCENT_CYAN)
-                                        } else {
-                                            this.bg(BG_CARD).border_color(BORDER_DARK).hover(|s| s.bg(BG_CARD_HOVER))
-                                        }
-                                    })
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        if this.active_engine != ENGINE_REMOTE {
-                                            let catalog = this.models_catalog.clone();
-                                            if let Some(target) = catalog.iter().find(|m| m.default_engine == ENGINE_REMOTE) {
-                                                this.switch_to_server_model(target.clone(), window, cx);
-                                            } else {
-                                                this.start_local_server(window, cx);
-                                                let url = this.api_url_input.clone();
-                                                this.switch_remote_asr(url, None, window, cx);
-                                            }
-                                        }
-                                    }))
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_start()
-                                            .gap_2()
-                                            .child(
-                                                div().flex_1().min_w_0().text_sm().font_semibold().text_color(TEXT_MAIN).child("Serveur Local / OpenAI API (Speaches)"),
-                                            )
-                                            .child(
-                                                if self.active_engine == ENGINE_REMOTE {
-                                                    div().flex_none().px_2().py_0p5().rounded(px(9999.)).bg(rgba_hex(0x1e40af)).text_xs().text_color(rgba_hex(0xbfdbfe)).child("Actif")
-                                                } else {
-                                                    div().flex_none().px_2().py_0p5().rounded(px(9999.)).bg(rgba_hex(0x26262c)).text_xs().text_color(TEXT_MUTED).child("Cliquer pour activer")
-                                                },
-                                            ),
-                                    )
-                                    .child(
-                                        div().text_xs().text_color(TEXT_MUTED).child("Serveur ASR local haute performance (Faster-Whisper, Qwen, Voxtral, Moonshine)."),
-                                    ),
-                            )
-                            .child(
-                                // Kyutai streaming card (STT 1B or Hibiki simultaneous translation)
-                                v_flex()
-                                    .id("card-kyutai-streaming")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .p_4()
-                                    .rounded(px(12.))
-                                    .border_1()
-                                    .cursor_pointer()
-                                    .map(|this| {
-                                        if self.active_engine == ENGINE_KYUTAI || self.active_engine == ENGINE_HIBIKI {
-                                            this.bg(rgba_hex(0x24192b)).border_color(ACCENT_MAGENTA)
-                                        } else {
-                                            this.bg(BG_CARD).border_color(BORDER_DARK).hover(|s| s.bg(BG_CARD_HOVER))
-                                        }
-                                    })
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        if this.active_engine != ENGINE_KYUTAI && this.active_engine != ENGINE_HIBIKI {
-                                            let catalog = this.models_catalog.clone();
-                                            if let Some(target) = catalog.iter().find(|m| m.default_engine == ENGINE_KYUTAI) {
-                                                this.activate_local_model(target.clone(), window, cx);
-                                            }
-                                        }
-                                    }))
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_start()
-                                            .gap_2()
-                                            .child(
-                                                div().flex_1().min_w_0().text_sm().font_semibold().text_color(TEXT_MAIN).child(format!(
-                                                    "Streaming Kyutai ({})",
-                                                    crate::stt::models::candle_backend_label()
-                                                )),
-                                            )
-                                            .child(
-                                                if self.active_engine == ENGINE_KYUTAI || self.active_engine == ENGINE_HIBIKI {
-                                                    div().flex_none().px_2().py_0p5().rounded(px(9999.)).bg(rgba_hex(0x701a75)).text_xs().text_color(rgba_hex(0xf5d0fe)).child("Actif")
-                                                } else {
-                                                    div().flex_none().px_2().py_0p5().rounded(px(9999.)).bg(rgba_hex(0x26262c)).text_xs().text_color(TEXT_MUTED).child("Cliquer pour activer")
-                                                },
-                                            ),
-                                    )
-                                    .child(
-                                        div().text_xs().text_color(TEXT_MUTED).child("Mots en direct (~0,5 s) avec Kyutai STT, ou traduction simultanée FR→EN avec Hibiki."),
-                                    ),
-                            ),
-                    ),
+                card()
+                    .child(title_with_info(
+                        "Mode d'écoute",
+                        "info-mode",
+                        "Temps réel : idéal pour le direct. Haute précision : meilleur pour les enregistrements et les mots techniques. Traduction simultanée : traduit directement la voix.",
+                    ))
+                    .child(h_flex().items_stretch().gap_3().children(modes.into_iter().map(|(key, title, hint, sel)| {
+                        option_card(SharedString::from(format!("mode-{key}")), title, hint, sel).on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                let id = match key {
+                                    "realtime" => KYUTAI_STT_MODEL_ID.to_string(),
+                                    "precise" => this.whisper_choice.clone(),
+                                    _ => this.hibiki_choice.clone(),
+                                };
+                                if let Some(meta) = this.model_meta(&id).cloned() {
+                                    if !this.is_model_active(&meta) {
+                                        this.activate_local_model(meta, window, cx);
+                                    }
+                                }
+                            },
+                        ))
+                    }))),
             )
             .when(!self.engine_message.is_empty(), |this| {
                 this.child(
                     div()
                         .px_4()
                         .py_2()
-                        .rounded(px(8.))
-                        .bg(rgba_hex(0x1a1a1e))
+                        .bg(WHITE)
                         .border_1()
-                        .border_color(BORDER_SUBTLE)
+                        .border_color(GREY_DARK)
                         .text_xs()
-                        .text_color(TEXT_BODY)
+                        .text_color(INK)
                         .child(self.engine_message.clone()),
                 )
             })
             .child(
-                // Section 1.5: Accélération Matérielle (GPU NVIDIA / Vulkan / CUDA / Metal / CPU)
-                v_flex()
-                    .p_5()
-                    .rounded(px(14.))
-                    .bg(BG_CARD)
-                    .border_1()
-                    .border_color(BORDER_DARK)
-                    .gap_4()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(TEXT_MAIN)
-                                            .child("Accélération Matérielle (GPU NVIDIA / Vulkan / CUDA / CPU)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(TEXT_MUTED)
-                                            .child("Choisissez le backend matériel, la carte graphique dédiée et les options d'inférence locale."),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(8.))
-                                    .bg(if self.use_gpu && crate::stt::has_compiled_gpu_backend() {
-                                        rgba_hex(0x143322)
-                                    } else {
-                                        rgba_hex(0x26262c)
-                                    })
-                                    .border_1()
-                                    .border_color(if self.use_gpu && crate::stt::has_compiled_gpu_backend() {
-                                        ACCENT_GREEN
-                                    } else {
-                                        BORDER_DARK
-                                    })
-                                    .text_xs()
-                                    .font_bold()
-                                    .text_color(if self.use_gpu && crate::stt::has_compiled_gpu_backend() {
-                                        ACCENT_GREEN
-                                    } else {
-                                        TEXT_BODY
-                                    })
-                                    .child(format!("Actif : {}", active_hw_summary)),
-                            ),
-                    )
-                    .child(
-                        // Row 1: Backend Mode Selector (equal-height options)
-                        h_flex()
-                            .items_stretch()
-                            .gap_3()
-                            .children(backend_options.iter().map(|(val, title, hint)| {
-                                let is_sel = cur_backend == *val;
-                                let val_str = (*val).to_string();
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .id(SharedString::from(format!("gpu-backend-{}", val)))
-                                    .cursor_pointer()
-                                    .p_3()
-                                    .rounded(px(8.))
-                                    .map(|this| {
-                                        if is_sel {
-                                            this.bg(rgba_hex(0x1e3a5f)).border_1().border_color(ACCENT_CYAN)
-                                        } else {
-                                            this.bg(rgba_hex(0x1a1a1e)).border_1().border_color(BORDER_SUBTLE).hover(|s| s.bg(BG_CARD_HOVER))
-                                        }
-                                    })
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                        let next_use_gpu = val_str != "cpu";
-                                        this.apply_gpu_settings(
-                                            next_use_gpu,
-                                            val_str.clone(),
-                                            cur_dev,
-                                            cur_flash,
-                                            cur_threads,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(if is_sel { ACCENT_CYAN } else { TEXT_MAIN })
-                                                    .child(*title),
-                                            )
-                                            .child(div().text_xs().text_color(TEXT_MUTED).child(*hint)),
-                                    )
-                            })),
-                    )
-                    .when(!self.gpu_devices.is_empty(), |this| {
-                        this.child(
-                            v_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(TEXT_BODY)
-                                        .child("Carte(s) Graphique(s) Détectée(s) :"),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_3()
-                                        .children(self.gpu_devices.iter().map(|gpu| {
-                                            let is_sel = self.use_gpu && self.gpu_device == gpu.index;
-                                            let idx = gpu.index;
-                                            let backend_lower = gpu.backend.to_ascii_lowercase();
-                                            let vram_str = if gpu.vram_total_mb > 0 {
-                                                format!(
-                                                    "{} Mo libres / {} Mo VRAM",
-                                                    gpu.vram_free_mb, gpu.vram_total_mb
-                                                )
-                                            } else {
-                                                format!("Périphérique #{} ({})", gpu.index, gpu.dev_name)
-                                            };
-                                            div()
-                                                .flex_1()
-                                                .id(SharedString::from(format!("gpu-dev-{}", idx)))
-                                                .cursor_pointer()
-                                                .p_3()
-                                                .rounded(px(8.))
-                                                .map(|el| {
-                                                    if is_sel {
-                                                        el.bg(rgba_hex(0x163520)).border_1().border_color(ACCENT_GREEN)
-                                                    } else {
-                                                        el.bg(rgba_hex(0x1a1a1e)).border_1().border_color(BORDER_SUBTLE).hover(|s| s.bg(BG_CARD_HOVER))
-                                                    }
-                                                })
-                                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                                    let next_backend = if this.gpu_backend == "cpu" {
-                                                        backend_lower.clone()
-                                                    } else {
-                                                        this.gpu_backend.clone()
-                                                    };
-                                                    this.apply_gpu_settings(
-                                                        true,
-                                                        next_backend,
-                                                        idx,
-                                                        cur_flash,
-                                                        cur_threads,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(
-                                                    h_flex()
-                                                        .justify_between()
-                                                        .items_center()
-                                                        .child(
-                                                            v_flex()
-                                                                .gap_0p5()
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .font_semibold()
-                                                                        .text_color(if is_sel { ACCENT_GREEN } else { TEXT_MAIN })
-                                                                        .child(format!(
-                                                                            "GPU #{}: {} ({})",
-                                                                            gpu.index, gpu.description, gpu.backend
-                                                                        )),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(TEXT_MUTED)
-                                                                        .child(vram_str),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            if is_sel {
-                                                                div()
-                                                                    .px_2()
-                                                                    .py_0p5()
-                                                                    .rounded(px(6.))
-                                                                    .bg(rgba_hex(0x166534))
-                                                                    .text_xs()
-                                                                    .text_color(rgba_hex(0xbbf7d0))
-                                                                    .child("Sélectionné")
-                                                            } else {
-                                                                div()
-                                                            },
-                                                        ),
-                                                )
-                                        })),
-                                ),
-                        )
+                card()
+                    .gap_3()
+                    .child(title_with_info(
+                        "Modèles",
+                        "info-models",
+                        "Chaque mode utilise un modèle installé sur votre ordinateur. Téléchargez-le une fois, il fonctionne ensuite hors ligne.",
+                    ))
+                    .child(self.render_model_line("Temps réel", "Kyutai · français et anglais", KYUTAI_STT_MODEL_ID, None, cx))
+                    .child({
+                        let items = self.choice_items("whisper", WHISPER_CHOICES, &self.whisper_choice.clone(), cx);
+                        let label = self.choice_label(WHISPER_CHOICES, &self.whisper_choice);
+                        let dropdown = self.render_dropdown("whisper", label, items, cx).into_any_element();
+                        self.render_model_line("Haute précision", "Whisper · 99 langues", &self.whisper_choice.clone(), Some(dropdown), cx)
                     })
-                    .child(
-                        // Row 3: Flash Attention & CPU Threads
-                        h_flex()
-                            .gap_4()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                // Flash Attention Toggle
-                                div()
-                                    .id("btn-toggle-flash-attn")
-                                    .cursor_pointer()
-                                    .px_3p5()
-                                    .py_2()
-                                    .rounded(px(8.))
-                                    .map(|this| {
-                                        if self.flash_attn {
-                                            this.bg(rgba_hex(0x1e3a5f)).border_1().border_color(ACCENT_CYAN)
-                                        } else {
-                                            this.bg(rgba_hex(0x1a1a1e)).border_1().border_color(BORDER_SUBTLE).hover(|s| s.bg(BG_CARD_HOVER))
-                                        }
-                                    })
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                        let next_flash = !this.flash_attn;
-                                        let use_gpu = this.use_gpu;
-                                        let backend = this.gpu_backend.clone();
-                                        this.apply_gpu_settings(
-                                            use_gpu,
-                                            backend,
-                                            cur_dev,
-                                            next_flash,
-                                            cur_threads,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .size(px(8.))
-                                                    .rounded_full()
-                                                    .bg(if self.flash_attn { ACCENT_CYAN } else { rgba_hex(0x6b7280) }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(if self.flash_attn { ACCENT_CYAN } else { TEXT_BODY })
-                                                    .child(if self.flash_attn {
-                                                        "⚡ Flash Attention GPU : Activé"
-                                                    } else {
-                                                        "⚡ Flash Attention GPU : Désactivé"
-                                                    }),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                // CPU Threads Selector
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(TEXT_MUTED)
-                                            .child("Threads CPU :"),
-                                    )
-                                    .children({
-                                        // Always offer the value auto-detected for this machine.
-                                        let mut opts = vec![2usize, 4, 8, 12, 16];
-                                        for extra in [crate::stt::recommended_cpu_threads(), self.n_threads] {
-                                            if !opts.contains(&extra) {
-                                                opts.push(extra);
-                                            }
-                                        }
-                                        opts.sort_unstable();
-                                        opts
-                                    }.into_iter().map(|th| {
-                                        let is_sel = self.n_threads == th;
-                                        div()
-                                            .id(SharedString::from(format!("cpu-threads-{}", th)))
-                                            .cursor_pointer()
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded(px(6.))
-                                            .map(|this| {
-                                                if is_sel {
-                                                    this.bg(rgba_hex(0x1e3a5f)).border_1().border_color(ACCENT_CYAN)
-                                                } else {
-                                                    this.bg(rgba_hex(0x1a1a1e)).border_1().border_color(BORDER_SUBTLE).hover(|s| s.bg(BG_CARD_HOVER))
-                                                }
-                                            })
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                                let use_gpu = this.use_gpu;
-                                                let backend = this.gpu_backend.clone();
-                                                this.apply_gpu_settings(
-                                                    use_gpu,
-                                                    backend,
-                                                    cur_dev,
-                                                    cur_flash,
-                                                    th,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_bold()
-                                                    .text_color(if is_sel { ACCENT_CYAN } else { TEXT_BODY })
-                                                    .child(format!("{}", th)),
-                                            )
-                                    })),
-                            ),
-                    ),
+                    .child({
+                        let items = self.choice_items("hibiki", HIBIKI_CHOICES, &self.hibiki_choice.clone(), cx);
+                        let label = self.choice_label(HIBIKI_CHOICES, &self.hibiki_choice);
+                        let dropdown = self.render_dropdown("hibiki", label, items, cx).into_any_element();
+                        self.render_model_line("Traduction simultanée", "Hibiki · français vers anglais", &self.hibiki_choice.clone(), Some(dropdown), cx)
+                    })
+                    .child(self.render_model_line(
+                        "Traduction de texte",
+                        "MADLAD · 400 langues",
+                        crate::stt::models::MADLAD_MODEL_ID,
+                        None,
+                        cx,
+                    )),
             )
             .child(
-                // Section 2: Local Server Management
-                v_flex()
-                    .p_5()
-                    .rounded(px(14.))
-                    .bg(BG_CARD)
-                    .border_1()
-                    .border_color(BORDER_DARK)
-                    .gap_4()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div().text_sm().font_semibold().text_color(TEXT_MAIN).child("Gestionnaire de Serveur ASR Local"),
-                            )
-                            .child(
-                                div().text_xs().text_color(TEXT_MUTED).child(format!("Statut : {}", self.local_server_status)),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .id("btn-start-local")
-                                    .cursor_pointer()
-                                    .px_4()
-                                    .py_2()
-                                    .rounded(px(8.))
-                                    .bg(rgba_hex(0x22c55e))
-                                    .border_1()
-                                    .border_color(ACCENT_GREEN)
-                                    .hover(|s| s.bg(rgba_hex(0x16a34a)))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.start_local_server(window, cx);
-                                    }))
-                                    .child(
-                                        div().text_xs().font_semibold().text_color(rgba_hex(0xffffff)).child("🚀 Démarrer Serveur Local (Port 8000)"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-stop-local")
-                                    .cursor_pointer()
-                                    .px_4()
-                                    .py_2()
-                                    .rounded(px(8.))
-                                    .bg(rgba_hex(0x7f1d1d))
-                                    .border_1()
-                                    .border_color(ACCENT_RED)
-                                    .hover(|s| s.bg(rgba_hex(0x991b1b)))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.stop_local_asr_server(cx);
-                                        window.push_notification(Notification::info("Serveur ASR local arrêté."), cx);
-                                    }))
-                                    .child(
-                                        div().text_xs().font_semibold().text_color(rgba_hex(0xffffff)).child("⏹️ Arrêter Serveur"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-test-server")
-                                    .cursor_pointer()
-                                    .px_4()
-                                    .py_2()
-                                    .rounded(px(8.))
-                                    .bg(rgba_hex(0x38bdf8))
-                                    .border_1()
-                                    .border_color(ACCENT_CYAN)
-                                    .hover(|s| s.bg(rgba_hex(0x0284c7)))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        let url = this.api_url_input.clone();
-                                        let key = if this.api_key_input.is_empty() { None } else { Some(this.api_key_input.clone()) };
-                                        this.test_server_connection(url, key, window, cx);
-                                    }))
-                                    .child(
-                                        div().text_xs().font_semibold().text_color(rgba_hex(0xffffff)).child("Tester Connexion ASR"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-use-server")
-                                    .cursor_pointer()
-                                    .px_4()
-                                    .py_2()
-                                    .rounded(px(8.))
-                                    .bg(rgba_hex(0x26262c))
-                                    .border_1()
-                                    .border_color(BORDER_DARK)
-                                    .hover(|s| s.bg(BG_CARD_HOVER))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        let url = this.api_url_input.clone();
-                                        let key = if this.api_key_input.is_empty() { None } else { Some(this.api_key_input.clone()) };
-                                        this.switch_remote_asr(url, key, window, cx);
-                                    }))
-                                    .child(
-                                        div().text_xs().font_semibold().text_color(TEXT_MAIN).child("Utiliser ce Serveur pour ASR"),
-                                    ),
-                            ),
-                    ),
-            )
-            .child(
-                // Section 3: Model Catalog Table
-                v_flex()
-                    .p_5()
-                    .rounded(px(14.))
-                    .bg(BG_CARD)
-                    .border_1()
-                    .border_color(BORDER_DARK)
-                    .gap_4()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div().text_sm().font_semibold().text_color(TEXT_MAIN).child("Catalogue des modèles (Kyutai, Whisper, MADLAD, serveur local)"),
-                            )
-                            .child(
-                                if self.is_downloading {
-                                    div().text_xs().text_color(ACCENT_YELLOW).child(format!("Téléchargement en cours : {:.1}% - {}", self.download_pct, self.download_msg))
-                                } else {
-                                    div().text_xs().text_color(TEXT_MUTED).child(format!(
-                                        "Activation automatique du serveur ASR ou du moteur {}",
-                                        active_hw_summary
-                                    ))
-                                },
-                            ),
-                    )
+                card()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
                     .child(
                         v_flex()
-                            .gap_2()
-                            .children(self.models_catalog.iter().map(|meta| {
-                                let is_local = meta.is_local_gpu;
-                                let is_whisper = is_local;
-                                let is_active = if meta.kind == KIND_TRANSLATION {
-                                    self.translation_engine == ENGINE_MADLAD
-                                } else {
-                                    self.active_model_id == meta.id && self.active_engine == meta.default_engine
-                                };
-                                let installed = if is_local { is_model_installed(meta) } else { true };
-                                let meta_clone1 = meta.clone();
-                                let meta_clone2 = meta.clone();
-                                let size_str = if meta.file_size_mb > 0 {
-                                    format!("{} Mo", meta.file_size_mb)
-                                } else {
-                                    "Endpoint ASR".to_string()
-                                };
-                                let model_id_key = meta.id.clone();
-                                let badge_text = meta.badge.clone();
-
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_4()
-                                    .p_3()
-                                    .rounded(px(8.))
-                                    .bg(rgba_hex(0x1a1a1e))
-                                    .border_1()
-                                    .border_color(BORDER_SUBTLE)
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_3()
-                                            .items_center()
-                                            .child(
-                                                div().flex_none().size(px(8.)).rounded_full().bg(if is_active { ACCENT_GREEN } else if installed { ACCENT_CYAN } else { rgba_hex(0x6b7280) }),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_0p5()
-                                                    .child(
-                                                        h_flex()
-                                                            .flex_wrap()
-                                                            .gap_x_2()
-                                                            .gap_y_1()
-                                                            .items_center()
-                                                            .child(div().text_sm().font_medium().text_color(TEXT_MAIN).child(meta.name.clone()))
-                                                            .child(
-                                                                div()
-                                                                    .px_1p5()
-                                                                    .py_0p5()
-                                                                    .rounded(px(4.))
-                                                                    .bg(if meta.kind == KIND_SPEECH_TRANSLATION || meta.default_engine == ENGINE_KYUTAI { rgba_hex(0x4a1d4f) } else if meta.kind == KIND_TRANSLATION { rgba_hex(0x3f3a12) } else if is_whisper { rgba_hex(0x14532d) } else { rgba_hex(0x1e3a5f) })
-                                                                    .text_xs()
-                                                                    .text_color(if meta.kind == KIND_SPEECH_TRANSLATION || meta.default_engine == ENGINE_KYUTAI { rgba_hex(0xf5d0fe) } else if meta.kind == KIND_TRANSLATION { rgba_hex(0xfef08a) } else if is_whisper { rgba_hex(0x86efac) } else { rgba_hex(0x93c5fd) })
-                                                                    .child(badge_text),
-                                                            ),
-                                                    )
-                                                    .child(div().text_xs().text_color(TEXT_MUTED).child(meta.description.clone())),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .flex_none()
-                                            .gap_3()
-                                            .items_center()
-                                            .child(div().w(px(84.)).text_right().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(TEXT_DIM).child(size_str))
-                                            .child(
-                                                if is_active {
-                                                    div().px_3().py_1().rounded(px(6.)).bg(rgba_hex(0x166534)).text_xs().font_semibold().text_color(rgba_hex(0xbbf7d0)).child("Actif").into_any_element()
-                                                } else if !is_whisper {
-                                                    // Non-whisper model: auto-starts local ASR server
-                                                    div()
-                                                        .id(SharedString::from(format!("act-srv-{}", model_id_key)))
-                                                        .cursor_pointer()
-                                                        .px_3()
-                                                        .py_1()
-                                                        .rounded(px(6.))
-                                                        .bg(rgba_hex(0x1e3a5f))
-                                                        .border_1()
-                                                        .border_color(ACCENT_CYAN)
-                                                        .hover(|s| s.bg(rgba_hex(0x2563eb)))
-                                                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                                            this.switch_to_server_model(meta_clone1.clone(), window, cx);
-                                                        }))
-                                                        .child(div().text_xs().font_semibold().text_color(rgba_hex(0xbfdbfe)).child("Activer (Serveur ASR)"))
-                                                        .into_any_element()
-                                                } else if installed {
-                                                    // Whisper local model installed
-                                                    div()
-                                                        .id(SharedString::from(format!("act-{}", model_id_key)))
-                                                        .cursor_pointer()
-                                                        .px_3()
-                                                        .py_1()
-                                                        .rounded(px(6.))
-                                                        .bg(rgba_hex(0x1e3a5f))
-                                                        .border_1()
-                                                        .border_color(ACCENT_CYAN)
-                                                        .hover(|s| s.bg(rgba_hex(0x2563eb)))
-                                                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                                            this.activate_local_model(meta_clone1.clone(), window, cx);
-                                                        }))
-                                                        .child(div().text_xs().font_semibold().text_color(rgba_hex(0xbfdbfe)).child("Activer (local)"))
-                                                        .into_any_element()
-                                                } else {
-                                                    // Whisper local model needs download
-                                                    let is_this_downloading = self.is_downloading && self.download_model_id == meta.id;
-                                                    div()
-                                                        .id(SharedString::from(format!("dl-{}", model_id_key)))
-                                                        .cursor_pointer()
-                                                        .px_3()
-                                                        .py_1()
-                                                        .rounded(px(6.))
-                                                        .bg(rgba_hex(0x26262c))
-                                                        .border_1()
-                                                        .border_color(BORDER_DARK)
-                                                        .hover(|s| s.bg(BG_CARD_HOVER))
-                                                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                                            this.activate_local_model(meta_clone2.clone(), window, cx);
-                                                        }))
-                                                        .child(div().text_xs().font_semibold().text_color(TEXT_BODY).child(
-                                                            if is_this_downloading {
-                                                                format!("Téléchargement ({:.0}%)", self.download_pct)
-                                                            } else {
-                                                                "Télécharger".to_string()
-                                                            }
-                                                        ))
-                                                        .into_any_element()
-                                                },
-                                            ),
-                                    )
-                            })),
-                    ),
+                            .gap_0p5()
+                            .child(title_with_info(
+                                "Utiliser la carte graphique",
+                                "info-gpu",
+                                "Beaucoup plus rapide. Désactivez seulement en cas de problème d'affichage ou de pilote.",
+                            ))
+                            .child(div().text_xs().text_color(TEXT_MUTED).child(gpu_hint)),
+                    )
+                    .child(toggle("toggle-gpu", gpu_on).when(gpu_available, |el| {
+                        el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            if this.gpu_in_use() {
+                                this.apply_gpu_settings(false, "cpu".to_string(), cur_dev, cur_flash, cur_threads, window, cx);
+                            } else {
+                                this.apply_gpu_settings(true, "auto".to_string(), cur_dev, cur_flash, cur_threads, window, cx);
+                            }
+                        }))
+                    })),
             )
+            .child(self.render_advanced_row(
+                GuiTab::Modeles,
+                "Moteur de calcul, threads processeur, autres modèles",
+                cx,
+            ))
+            .into_any_element()
     }
 
-    // ═══════════════════════════════════════════════════════════════
-    // TAB: LANGUES (SOURCE & TARGET TRANSLATION)
-    // ═══════════════════════════════════════════════════════════════
-    fn render_langues_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let source_languages = [
-            ("auto", "⚡ Détection Auto (Multilingue)"),
-            ("fr", "Français"),
-            ("en", "English"),
-            ("es", "Español"),
-            ("de", "Deutsch"),
-            ("it", "Italiano"),
-            ("ja", "日本語"),
-            ("zh", "简体中文"),
-            ("pt", "Português"),
-            ("ru", "Русский"),
-            ("ar", "العربية"),
-            ("ko", "한국어"),
+    fn choice_label(&self, choices: &[(&str, &str, &str)], current: &str) -> String {
+        let (id, title) = choices
+            .iter()
+            .find(|(id, _, _)| *id == current)
+            .map(|(id, title, _)| (*id, *title))
+            .unwrap_or((choices[0].0, choices[0].1));
+        match self.model_meta(id) {
+            Some(meta) => format!("{} · {}", title, format_size(meta.file_size_mb)),
+            None => title.to_string(),
+        }
+    }
+
+    fn choice_items(
+        &self,
+        key: &'static str,
+        choices: &[(&'static str, &'static str, &'static str)],
+        current: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<MenuItem> {
+        choices
+            .iter()
+            .filter_map(|(id, title, hint)| {
+                let meta = self.model_meta(id)?;
+                let installed = is_model_installed(meta);
+                let id_owned = (*id).to_string();
+                Some(MenuItem {
+                    id: id_owned.clone(),
+                    title: (*title).to_string(),
+                    hint: if installed { format!("{hint} · installé") } else { (*hint).to_string() },
+                    right: format_size(meta.file_size_mb),
+                    selected: *id == current,
+                    on_pick: Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if key == "whisper" {
+                            this.whisper_choice = id_owned.clone();
+                        } else {
+                            this.hibiki_choice = id_owned.clone();
+                        }
+                        this.open_menu = None;
+                        cx.notify();
+                    })),
+                })
+            })
+            .collect()
+    }
+
+    /// One model family on one line: status, name, optional variant picker, action
+    /// button, and a segmented progress bar while it downloads.
+    fn render_model_line(
+        &self,
+        title: &'static str,
+        subtitle: &'static str,
+        model_id: &str,
+        dropdown: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(meta) = self.model_meta(model_id).cloned() else {
+            return div().into_any_element();
+        };
+        let active = self.is_model_active(&meta);
+        let installed = is_model_installed(&meta);
+        let downloading = self.is_downloading && self.download_model_id == meta.id;
+        let mono = self.mono(cx);
+        let line_id = SharedString::from(format!("model-line-{}", meta.id));
+
+        let action: AnyElement = if downloading {
+            div()
+                .text_sm()
+                .font_bold()
+                .font_family(mono.clone())
+                .text_color(BLUE)
+                .child(format!("{:.0} %", self.download_pct))
+                .into_any_element()
+        } else if active {
+            div()
+                .px_3()
+                .py_1()
+                .bg(BLUE_TINT)
+                .border_2()
+                .border_color(BLUE)
+                .text_xs()
+                .font_semibold()
+                .text_color(BLUE)
+                .child("Actif")
+                .into_any_element()
+        } else {
+            let meta_for_click = meta.clone();
+            btn_sm(
+                SharedString::from(format!("act-{}", meta.id)),
+                if installed { "Utiliser" } else { "Télécharger" },
+                Btn::Neutral,
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if meta_for_click.kind == KIND_TRANSLATION {
+                    this.set_translation_engine(ENGINE_MADLAD, window, cx);
+                } else {
+                    this.activate_local_model(meta_for_click.clone(), window, cx);
+                }
+            }))
+            .into_any_element()
+        };
+
+        v_flex()
+            .id(line_id)
+            .w_full()
+            .gap_2()
+            .px_3()
+            .py_2p5()
+            .bg(if downloading { WHITE } else { PAPER })
+            .border_2()
+            .border_color(if downloading { BLUE } else { GREY })
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2p5()
+                            .items_center()
+                            .child(div().flex_none().size(px(8.)).bg(if active || downloading {
+                                BLUE
+                            } else if installed {
+                                INK
+                            } else {
+                                GREY_DARK
+                            }))
+                            .child(div().text_sm().font_semibold().text_color(INK).child(title))
+                            .child(div().text_sm().text_color(TEXT_MUTED).child(if downloading {
+                                format!("Téléchargement de {}…", meta.name)
+                            } else {
+                                subtitle.to_string()
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap_2()
+                            .items_center()
+                            .when_some(dropdown, |el, d| el.child(d))
+                            .child(action),
+                    ),
+            )
+            .when(downloading, |el| {
+                el.child(block_progress(self.download_pct, 40)).child(
+                    div()
+                        .text_xs()
+                        .text_color(TEXT_MUTED)
+                        .child(if self.download_msg.is_empty() {
+                            "Téléchargement en cours…".to_string()
+                        } else {
+                            self.download_msg.clone()
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_modeles_advanced(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cur_backend = if !self.use_gpu { "cpu".to_string() } else { self.gpu_backend.to_ascii_lowercase() };
+        let (cur_dev, cur_flash) = (self.gpu_device, self.flash_attn);
+        let mono = self.mono(cx);
+
+        #[cfg(target_os = "macos")]
+        let backend_options: &[(&str, &str, &str)] = &[
+            ("auto", "Automatique (recommandé)", "Choisit le meilleur pour votre Mac"),
+            ("metal", "Metal", "Puce Apple"),
+            ("cpu", "Processeur seul", "Plus lent, sans carte graphique"),
+        ];
+        #[cfg(not(target_os = "macos"))]
+        let backend_options: &[(&str, &str, &str)] = &[
+            ("auto", "Automatique (recommandé)", "Choisit le meilleur pour votre PC"),
+            ("vulkan", "Vulkan", "Cartes AMD et Intel"),
+            ("cuda", "CUDA", "Cartes NVIDIA"),
+            ("cpu", "Processeur seul", "Plus lent, sans carte graphique"),
         ];
 
-        let target_languages = [
-            ("en", "English"),
-            ("fr", "Français"),
-            ("es", "Español"),
-            ("de", "Deutsch"),
-            ("it", "Italiano"),
-            ("ja", "日本語"),
-            ("zh", "简体中文"),
-            ("pt", "Português"),
-            ("ru", "Русский"),
-            ("ar", "العربية"),
-            ("ko", "한국어"),
-        ];
+        let mut thread_opts = vec![2usize, 4, 8, 12, 16];
+        for extra in [crate::stt::recommended_cpu_threads(), self.n_threads] {
+            if !thread_opts.contains(&extra) {
+                thread_opts.push(extra);
+            }
+        }
+        thread_opts.sort_unstable();
 
-        let cur_source = self.configured_source_lang.to_lowercase();
-        let cur_target = self.configured_target_lang.to_lowercase();
+        let other_models: Vec<ModelMetadata> = self
+            .models_catalog
+            .iter()
+            .filter(|m| (m.is_local_gpu && m.default_engine == ENGINE_WHISPER) || m.auto_start_server)
+            .cloned()
+            .collect();
 
         v_flex()
             .size_full()
             .p_6()
-            .gap_6()
+            .gap_5()
             .overflow_y_scrollbar()
+            .child(self.render_back_header("Modèles", cx))
             .child(
-                h_flex()
-                    .gap_6()
+                card()
+                    .child(section_title("Moteur de calcul"))
+                    .child(h_flex().items_stretch().gap_3().children(backend_options.iter().map(|(val, title, hint)| {
+                        let val_str = (*val).to_string();
+                        option_card(SharedString::from(format!("gpu-backend-{}", val)), title, *hint, cur_backend == *val)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                let threads = this.n_threads;
+                                this.apply_gpu_settings(val_str != "cpu", val_str.clone(), cur_dev, cur_flash, threads, window, cx);
+                            }))
+                    })))
                     .child(
-                        // Source Language Picker
-                        v_flex()
-                            .flex_1()
-                            .p_5()
-                            .rounded(px(14.))
-                            .bg(BG_CARD)
-                            .border_1()
-                            .border_color(BORDER_DARK)
-                            .gap_3()
-                            .child(div().text_sm().font_semibold().text_color(TEXT_MAIN).child("Langue Source (Voix parlée)"))
-                            .child(
-                                v_flex()
-                                    .gap_1p5()
-                                    .children(source_languages.iter().map(|(code, name)| {
-                                        let is_sel = cur_source == *code;
-                                        let code_str = code.to_string();
-                                        let cur_tgt = cur_target.clone();
-                                        div()
-                                            .id(SharedString::from(format!("src-lang-{}", code)))
-                                            .cursor_pointer()
-                                            .p_2p5()
-                                            .rounded(px(8.))
-                                            .map(|this| {
-                                                if is_sel {
-                                                    this.bg(rgba_hex(0x1e3a5f)).border_1().border_color(ACCENT_CYAN)
-                                                } else {
-                                                    this.bg(rgba_hex(0x19191d)).hover(|s| s.bg(BG_CARD_HOVER))
-                                                }
-                                            })
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                                this.set_languages(code_str.clone(), cur_tgt.clone(), cx);
-                                            }))
-                                            .child(
-                                                h_flex()
-                                                    .justify_between()
-                                                    .items_center()
-                                                    .child(div().text_sm().font_medium().text_color(if is_sel { TEXT_MAIN } else { TEXT_BODY }).child(*name))
-                                                    .child(div().text_xs().font_bold().text_color(if is_sel { ACCENT_CYAN } else { TEXT_DIM }).child(if *code == "auto" { "AUTO".to_string() } else { code.to_uppercase() })),
-                                            )
-                                    })),
-                            ),
-                    )
-                    .child(
-                        // Target Language Picker
-                        v_flex()
-                            .flex_1()
-                            .p_5()
-                            .rounded(px(14.))
-                            .bg(BG_CARD)
-                            .border_1()
-                            .border_color(BORDER_DARK)
-                            .gap_3()
-                            .child(div().text_sm().font_semibold().text_color(TEXT_MAIN).child("Langue Cible (Traduction)"))
-                            .child(
-                                v_flex()
-                                    .gap_1p5()
-                                    .children(target_languages.iter().map(|(code, name)| {
-                                        let is_sel = cur_target == *code;
-                                        let code_str = code.to_string();
-                                        let cur_src = cur_source.clone();
-                                        div()
-                                            .id(SharedString::from(format!("tgt-lang-{}", code)))
-                                            .cursor_pointer()
-                                            .p_2p5()
-                                            .rounded(px(8.))
-                                            .map(|this| {
-                                                if is_sel {
-                                                    this.bg(rgba_hex(0x2a1b38)).border_1().border_color(ACCENT_MAGENTA)
-                                                } else {
-                                                    this.bg(rgba_hex(0x19191d)).hover(|s| s.bg(BG_CARD_HOVER))
-                                                }
-                                            })
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                                this.set_languages(cur_src.clone(), code_str.clone(), cx);
-                                            }))
-                                            .child(
-                                                h_flex()
-                                                    .justify_between()
-                                                    .items_center()
-                                                    .child(div().text_sm().font_medium().text_color(if is_sel { TEXT_MAIN } else { TEXT_BODY }).child(*name))
-                                                    .child(div().text_xs().font_bold().text_color(if is_sel { ACCENT_MAGENTA } else { TEXT_DIM }).child(code.to_uppercase())),
-                                            )
-                                    })),
-                            ),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().text_xs().font_medium().text_color(TEXT_MUTED).child("Threads processeur :"))
+                            .children(thread_opts.into_iter().map(|th| {
+                                let sel = self.n_threads == th;
+                                div()
+                                    .id(SharedString::from(format!("cpu-threads-{}", th)))
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .border_2()
+                                    .border_color(if sel { BLUE } else { GREY })
+                                    .bg(if sel { BLUE_TINT } else { WHITE })
+                                    .text_xs()
+                                    .font_bold()
+                                    .text_color(if sel { BLUE } else { INK })
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                        let (use_gpu, backend) = (this.use_gpu, this.gpu_backend.clone());
+                                        this.apply_gpu_settings(use_gpu, backend, cur_dev, cur_flash, th, window, cx);
+                                    }))
+                                    .child(format!("{}", th))
+                            })),
                     ),
             )
-            .child(self.render_translation_engine_card(cx))
+            .child(
+                card()
+                    .gap_2()
+                    .child(section_title("Autres modèles"))
+                    .children(other_models.into_iter().map(|meta| {
+                        let active = self.is_model_active(&meta);
+                        let installed = is_model_installed(&meta);
+                        let downloading = self.is_downloading && self.download_model_id == meta.id;
+                        let is_server = !meta.is_local_gpu;
+                        let meta_click = meta.clone();
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .px_3()
+                            .py_2()
+                            .bg(PAPER)
+                            .border_1()
+                            .border_color(GREY)
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_2p5()
+                                    .items_center()
+                                    .child(div().flex_none().size(px(8.)).bg(if active {
+                                        BLUE
+                                    } else if installed || is_server {
+                                        INK
+                                    } else {
+                                        GREY_DARK
+                                    }))
+                                    .child(div().text_sm().font_medium().text_color(INK).child(meta.name.clone()))
+                                    .child(div().text_xs().text_color(TEXT_MUTED).child(if is_server {
+                                        "Serveur local, démarré automatiquement".to_string()
+                                    } else {
+                                        String::new()
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(mono.clone())
+                                            .text_color(TEXT_MUTED)
+                                            .child(format_size(meta.file_size_mb)),
+                                    )
+                                    .child(if active {
+                                        div()
+                                            .px_3()
+                                            .py_1()
+                                            .bg(BLUE_TINT)
+                                            .border_2()
+                                            .border_color(BLUE)
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(BLUE)
+                                            .child("Actif")
+                                            .into_any_element()
+                                    } else if downloading {
+                                        div()
+                                            .text_xs()
+                                            .font_bold()
+                                            .text_color(BLUE)
+                                            .child(format!("{:.0} %", self.download_pct))
+                                            .into_any_element()
+                                    } else {
+                                        btn_sm(
+                                            SharedString::from(format!("adv-act-{}", meta.id)),
+                                            if installed || is_server { "Utiliser" } else { "Télécharger" },
+                                            Btn::Neutral,
+                                        )
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                            if meta_click.is_local_gpu {
+                                                this.activate_local_model(meta_click.clone(), window, cx);
+                                            } else {
+                                                this.switch_to_server_model(meta_click.clone(), window, cx);
+                                            }
+                                        }))
+                                        .into_any_element()
+                                    }),
+                            )
+                    })),
+            )
     }
 
-    fn render_translation_engine_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let madlad_installed = crate::stt::models::is_model_id_installed(crate::stt::models::MADLAD_MODEL_ID);
-        let hibiki_active = self.active_engine == ENGINE_HIBIKI;
-        let options: Vec<(&'static str, String, String)> = vec![
-            (
-                ENGINE_MADLAD,
-                format!("MADLAD-400 local ({})", crate::stt::models::candle_backend_label()),
-                if madlad_installed {
-                    "Traduction intégrée, 400 langues, aucun envoi réseau.".to_string()
-                } else {
-                    "Non installé — cliquer pour télécharger (1,6 Go).".to_string()
-                },
-            ),
-            (
-                ENGINE_LOCAL_LLM,
-                "LLM local (LM Studio / Ollama)".to_string(),
-                format!("Serveur compatible OpenAI local : {}", self.translation_llm_url),
-            ),
-            (ENGINE_OFF, "Désactivée".to_string(), "Affiche uniquement la transcription.".to_string()),
-        ];
-        v_flex()
-            .p_5()
-            .rounded(px(14.))
-            .bg(BG_CARD)
-            .border_1()
-            .border_color(BORDER_DARK)
-            .gap_3()
-            .child(div().text_sm().font_semibold().text_color(TEXT_MAIN).child("Moteur de traduction (100 % local)"))
-            .when(hibiki_active, |this| {
-                this.child(
-                    div().text_xs().text_color(ACCENT_YELLOW).child(
-                        "Hibiki est actif : il traduit directement la voix française en anglais, ce réglage ne s'applique qu'à Whisper / Kyutai STT.",
-                    ),
-                )
+    // ═══════════════════════════════════════════════════════════════
+    // TAB: LANGUES
+    // ═══════════════════════════════════════════════════════════════
+    fn render_langues_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.advanced_tab == Some(GuiTab::Langues) {
+            return v_flex()
+                .size_full()
+                .p_6()
+                .gap_5()
+                .overflow_y_scrollbar()
+                .child(self.render_back_header("Langues", cx))
+                .child(self.render_translation_engine_card(cx))
+                .into_any_element();
+        }
+
+        let cur_source = self.configured_source_lang.to_lowercase();
+        let cur_target = self.configured_target_lang.to_lowercase();
+        let source_label = SOURCE_LANGUAGES
+            .iter()
+            .find(|(c, _)| *c == cur_source)
+            .map(|(_, n)| n.to_string())
+            .unwrap_or_else(|| cur_source.to_uppercase());
+        let target_label = TARGET_LANGUAGES
+            .iter()
+            .find(|(c, _)| *c == cur_target)
+            .map(|(_, n)| n.to_string())
+            .unwrap_or_else(|| cur_target.to_uppercase());
+
+        let source_items: Vec<MenuItem> = SOURCE_LANGUAGES
+            .iter()
+            .map(|(code, name)| {
+                let code_s = code.to_string();
+                let tgt = cur_target.clone();
+                MenuItem {
+                    id: code_s.clone(),
+                    title: name.to_string(),
+                    hint: String::new(),
+                    right: if *code == "auto" { "AUTO".into() } else { code.to_uppercase() },
+                    selected: cur_source == *code,
+                    on_pick: Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.open_menu = None;
+                        this.set_languages(code_s.clone(), tgt.clone(), cx);
+                    })),
+                }
             })
-            .child(
-                h_flex().gap_3().children(options.into_iter().map(|(id, title, hint)| {
-                    let is_sel = self.translation_engine == id;
-                    div()
-                        .flex_1()
-                        .id(SharedString::from(format!("trans-engine-{}", id)))
-                        .cursor_pointer()
-                        .p_3()
-                        .rounded(px(8.))
-                        .map(|this| {
-                            if is_sel {
-                                this.bg(rgba_hex(0x2a1b38)).border_1().border_color(ACCENT_MAGENTA)
-                            } else {
-                                this.bg(rgba_hex(0x1a1a1e)).border_1().border_color(BORDER_SUBTLE).hover(|s| s.bg(BG_CARD_HOVER))
-                            }
-                        })
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.set_translation_engine(id, window, cx);
-                        }))
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(div().text_xs().font_semibold().text_color(if is_sel { ACCENT_MAGENTA } else { TEXT_MAIN }).child(title))
-                                .child(div().text_xs().text_color(TEXT_MUTED).child(hint)),
-                        )
-                })),
-            )
-    }
+            .collect();
+        let target_items: Vec<MenuItem> = TARGET_LANGUAGES
+            .iter()
+            .map(|(code, name)| {
+                let code_s = code.to_string();
+                let src = cur_source.clone();
+                MenuItem {
+                    id: code_s.clone(),
+                    title: name.to_string(),
+                    hint: String::new(),
+                    right: code.to_uppercase(),
+                    selected: cur_target == *code,
+                    on_pick: Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.open_menu = None;
+                        this.set_languages(src.clone(), code_s.clone(), cx);
+                    })),
+                }
+            })
+            .collect();
 
-    // ═══════════════════════════════════════════════════════════════
-    // TAB: AUDIO & VAD
-    // ═══════════════════════════════════════════════════════════════
-    fn render_audio_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let vol_pct = (self.current_volume * 100.0).clamp(0.0, 100.0);
+        let translate_on = self.translation_engine != ENGINE_OFF;
+        let (swap_src, swap_tgt) = (cur_source.clone(), cur_target.clone());
 
         v_flex()
             .size_full()
@@ -2618,343 +2041,367 @@ impl VoiceBridgeApp {
             .gap_5()
             .overflow_y_scrollbar()
             .child(
-                v_flex()
-                    .p_5()
-                    .rounded(px(14.))
-                    .bg(BG_CARD)
-                    .border_1()
-                    .border_color(BORDER_DARK)
-                    .gap_3()
-                    .child(div().text_sm().font_semibold().text_color(TEXT_MAIN).child("Périphérique d'Entrée Audio (Microphone)"))
+                card()
+                    .child(title_with_info(
+                        "Langues",
+                        "info-langs",
+                        "Choisissez la langue que vous parlez et celle dans laquelle le texte est traduit. « Détection automatique » reconnaît la langue toute seule.",
+                    ))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_4()
+                            .items_end()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1p5()
+                                    .child(div().text_xs().text_color(TEXT_MUTED).child("Je parle"))
+                                    .child(self.render_dropdown("src-lang", source_label, source_items, cx)),
+                            )
+                            .child(
+                                btn("btn-swap-langs", "⇄", Btn::Ghost)
+                                    .px_3()
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if swap_src != "auto" {
+                                            this.set_languages(swap_tgt.clone(), swap_src.clone(), cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1p5()
+                                    .child(div().text_xs().text_color(TEXT_MUTED).child("Traduire en"))
+                                    .child(self.render_dropdown("tgt-lang", target_label, target_items, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                card()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
                     .child(
                         v_flex()
-                            .gap_2()
-                            .children(self.available_devices.iter().map(|dev| {
-                                let is_active = self.selected_device == *dev;
-                                let dev_name = dev.clone();
-                                let dev_key = dev.clone();
-                                div()
-                                    .id(SharedString::from(format!("dev-{}", dev_key)))
-                                    .cursor_pointer()
-                                    .p_3()
-                                    .rounded(px(8.))
-                                    .map(|this| {
-                                        if is_active {
-                                            this.bg(rgba_hex(0x1e3a5f)).border_1().border_color(ACCENT_CYAN)
-                                        } else {
-                                            this.bg(rgba_hex(0x1a1a1e)).hover(|s| s.bg(BG_CARD_HOVER))
-                                        }
-                                    })
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.selected_device = dev_name.clone();
-                                        let mut cfg = this.state.config.blocking_write();
-                                        cfg.audio.device_name = Some(dev_name.clone());
-                                        let _ = cfg.save_default();
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(div().text_sm().font_medium().text_color(TEXT_MAIN).child(dev.clone()))
-                                            .child(
-                                                if is_active {
-                                                    div().px_2().py_0p5().rounded(px(6.)).bg(rgba_hex(0x166534)).text_xs().text_color(rgba_hex(0xbbf7d0)).child("Sélectionné")
-                                                } else {
-                                                    div()
-                                                },
-                                            ),
-                                    )
-                            })),
-                    ),
+                            .gap_0p5()
+                            .child(title_with_info(
+                                "Traduire automatiquement",
+                                "info-translate",
+                                "Affiche la traduction sous le texte reconnu. La traduction se fait sur votre ordinateur.",
+                            ))
+                            .child(div().text_xs().text_color(TEXT_MUTED).child("Sur votre ordinateur, rien n'est envoyé sur Internet.")),
+                    )
+                    .child(toggle("toggle-translate", translate_on).on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            if this.translation_engine == ENGINE_OFF {
+                                this.set_translation_engine(ENGINE_MADLAD, window, cx);
+                            } else {
+                                this.set_translation_engine(ENGINE_OFF, window, cx);
+                            }
+                        },
+                    ))),
             )
+            .when(self.active_engine == ENGINE_HIBIKI, |this| {
+                this.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .bg(WHITE)
+                        .border_1()
+                        .border_color(GREY_DARK)
+                        .text_xs()
+                        .text_color(INK)
+                        .child("Traduction simultanée active : Hibiki traduit directement la voix française en anglais."),
+                )
+            })
+            .child(self.render_advanced_row(GuiTab::Langues, "Moteur de traduction", cx))
+            .into_any_element()
+    }
+
+    fn render_translation_engine_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let madlad_installed = crate::stt::models::is_model_id_installed(crate::stt::models::MADLAD_MODEL_ID);
+        let options: Vec<(&'static str, &'static str, String)> = vec![
+            (
+                ENGINE_MADLAD,
+                "MADLAD (recommandé)",
+                if madlad_installed {
+                    "Intégré, 400 langues, hors ligne".to_string()
+                } else {
+                    "À télécharger (1,6 Go)".to_string()
+                },
+            ),
+            (ENGINE_LOCAL_LLM, "LLM local", format!("LM Studio ou Ollama · {}", self.translation_llm_url)),
+            (ENGINE_OFF, "Désactivé", "Transcription seule".to_string()),
+        ];
+        card()
+            .child(section_title("Moteur de traduction"))
+            .child(h_flex().items_stretch().gap_3().children(options.into_iter().map(|(id, title, hint)| {
+                option_card(SharedString::from(format!("trans-engine-{}", id)), title, hint, self.translation_engine == id)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_translation_engine(id, window, cx);
+                    }))
+            })))
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // TAB: AUDIO
+    // ═══════════════════════════════════════════════════════════════
+    fn set_vad_threshold(&mut self, val: f32, cx: &mut Context<Self>) {
+        self.vad_threshold = val;
+        let mut cfg = self.state.config.blocking_write();
+        cfg.audio.vad_threshold = val;
+        let _ = cfg.save_default();
+        cx.notify();
+    }
+
+    fn set_vad_silence(&mut self, val: u64, cx: &mut Context<Self>) {
+        self.vad_silence_ms = val;
+        let mut cfg = self.state.config.blocking_write();
+        cfg.audio.vad_silence_duration_ms = val;
+        let _ = cfg.save_default();
+        cx.notify();
+    }
+
+    fn render_audio_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.advanced_tab == Some(GuiTab::AudioVad) {
+            return self.render_audio_advanced(cx).into_any_element();
+        }
+
+        let vol_pct = (self.current_volume * 100.0).clamp(0.0, 100.0);
+        let mono = self.mono(cx);
+        let device_label = if self.selected_device.is_empty() {
+            "Micro par défaut".to_string()
+        } else {
+            self.selected_device.clone()
+        };
+        let device_items: Vec<MenuItem> = self
+            .available_devices
+            .iter()
+            .map(|dev| {
+                let name = dev.clone();
+                MenuItem {
+                    id: dev.clone(),
+                    title: dev.clone(),
+                    hint: String::new(),
+                    right: String::new(),
+                    selected: self.selected_device == *dev,
+                    on_pick: Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.selected_device = name.clone();
+                        this.open_menu = None;
+                        let mut cfg = this.state.config.blocking_write();
+                        cfg.audio.device_name = Some(name.clone());
+                        let _ = cfg.save_default();
+                        cx.notify();
+                    })),
+                }
+            })
+            .collect();
+
+        let sensitivity: Vec<(String, &'static str, bool, ClickFn)> = [(0.025f32, "Faible"), (0.015, "Normale"), (0.008, "Élevée")]
+            .into_iter()
+            .map(|(val, label)| {
+                (
+                    format!("vad-sens-{label}"),
+                    label,
+                    (self.vad_threshold - val).abs() < 0.002,
+                    Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_vad_threshold(val, cx))) as ClickFn,
+                )
+            })
+            .collect();
+        let sentence_end: Vec<(String, &'static str, bool, ClickFn)> = [(400u64, "Courte"), (700, "Naturelle"), (1000, "Longue")]
+            .into_iter()
+            .map(|(val, label)| {
+                (
+                    format!("vad-end-{label}"),
+                    label,
+                    self.vad_silence_ms == val,
+                    Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_vad_silence(val, cx))) as ClickFn,
+                )
+            })
+            .collect();
+
+        v_flex()
+            .size_full()
+            .p_6()
+            .gap_5()
+            .overflow_y_scrollbar()
             .child(
-                // Live VU Meter Bar
-                v_flex()
-                    .p_5()
-                    .rounded(px(14.))
-                    .bg(BG_CARD)
-                    .border_1()
-                    .border_color(BORDER_DARK)
-                    .gap_3()
+                card()
+                    .child(title_with_info(
+                        "Microphone",
+                        "info-mic",
+                        "Le micro utilisé pour vous écouter. La barre doit bouger quand vous parlez.",
+                    ))
                     .child(
                         h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(div().text_sm().font_semibold().text_color(TEXT_MAIN).child("Niveau Microphone en Temps Réel"))
-                            .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(TEXT_DIM).child(format!("{:.1}%", vol_pct))),
-                    )
-                    .child(
-                        div()
                             .w_full()
-                            .h(px(12.))
-                            .rounded_full()
-                            .bg(rgba_hex(0x141418))
-                            .border_1()
-                            .border_color(BORDER_DARK)
-                            .p(px(2.))
+                            .gap_4()
+                            .items_center()
+                            .child(self.render_dropdown("device", device_label, device_items, cx))
+                            .child(div().flex_1().child(block_progress(vol_pct.min(100.0), 30)))
                             .child(
                                 div()
-                                    .h_full()
-                                    .w(px(vol_pct * 4.0))
-                                    .rounded_full()
-                                    .bg(if vol_pct > 80.0 { ACCENT_RED } else if vol_pct > 40.0 { ACCENT_YELLOW } else { ACCENT_GREEN }),
+                                    .w(px(48.))
+                                    .text_right()
+                                    .text_xs()
+                                    .font_family(mono)
+                                    .text_color(TEXT_MUTED)
+                                    .child(format!("{:.0} %", vol_pct)),
                             ),
                     ),
             )
             .child(
-                // Section 3: VAD Sensibilité (Seuil RMS)
-                v_flex()
-                    .p_5()
-                    .rounded(px(14.))
-                    .bg(BG_CARD)
-                    .border_1()
-                    .border_color(BORDER_DARK)
-                    .gap_3()
+                card()
+                    .child(section_title("Détection de la voix"))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_6()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_2()
+                                    .child(title_with_info_sm(
+                                        "Sensibilité",
+                                        "info-sens",
+                                        "Montez si votre voix n'est pas toujours captée. Baissez si des bruits (clavier, ventilation) déclenchent du texte.",
+                                    ))
+                                    .child(segmented(sensitivity)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_2()
+                                    .child(title_with_info_sm(
+                                        "Fin de phrase",
+                                        "info-end",
+                                        "Temps de silence avant d'afficher la phrase. Courte : plus réactif. Longue : garde les phrases entières.",
+                                    ))
+                                    .child(segmented(sentence_end)),
+                            ),
+                    ),
+            )
+            .child(self.render_advanced_row(
+                GuiTab::AudioVad,
+                "Seuil exact, durées minimale et maximale d'une phrase",
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    fn render_audio_advanced(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mono = self.mono(cx);
+        let threshold_opts = [
+            (0.008f32, "0,8 %", "Voix faible"),
+            (0.015, "1,5 %", "Recommandé"),
+            (0.025, "2,5 %", "Pièce bruyante"),
+            (0.040, "4 %", "Très bruyant"),
+        ];
+        let silence_opts = [
+            (400u64, "400 ms", "Rapide"),
+            (700, "700 ms", "Recommandé"),
+            (1000, "1 s", "Pauses courtes"),
+            (1500, "1,5 s", "Longues phrases"),
+        ];
+        let min_opts = [(200u64, "200 ms"), (350, "350 ms (recommandé)"), (500, "500 ms")];
+        let max_opts = [(8000u64, "8 s"), (15000, "15 s (recommandé)"), (25000, "25 s")];
+
+        let value_chip = |text: String| {
+            div()
+                .px_2()
+                .py_0p5()
+                .bg(BLUE_TINT)
+                .border_1()
+                .border_color(BLUE)
+                .text_xs()
+                .font_bold()
+                .font_family(mono.clone())
+                .text_color(BLUE)
+                .child(text)
+        };
+
+        v_flex()
+            .size_full()
+            .p_6()
+            .gap_5()
+            .overflow_y_scrollbar()
+            .child(self.render_back_header("Audio", cx))
+            .child(
+                card()
                     .child(
                         h_flex()
                             .justify_between()
                             .items_center()
                             .child(
                                 v_flex()
-                                    .child(div().text_sm().font_semibold().text_color(TEXT_MAIN).child("Sensibilité Détection Vocale (Seuil d'Énergie RMS)"))
-                                    .child(div().text_xs().text_color(TEXT_MUTED).child("Niveau sonore minimal requis pour démarrer la détection de parole.")),
+                                    .child(section_title("Seuil de détection"))
+                                    .child(div().text_xs().text_color(TEXT_MUTED).child("Volume minimal pour capter la voix")),
                             )
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(8.))
-                                    .bg(rgba_hex(0x1a2634))
-                                    .border_1()
-                                    .border_color(ACCENT_CYAN)
-                                    .text_xs()
-                                    .font_bold()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(ACCENT_CYAN)
-                                    .child(format!("{:.1}% RMS", self.vad_threshold * 100.0)),
-                            ),
+                            .child(value_chip(format!("{:.1} %", self.vad_threshold * 100.0))),
                     )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .children([
-                                (0.008f32, "0.8% - Haute", "Chuchotements / Micro éloigné"),
-                                (0.015f32, "1.5% - Recommandé", "Standard optimal voix parlée"),
-                                (0.025f32, "2.5% - Moyenne", "Filtre les bruits modérés"),
-                                (0.040f32, "4.0% - Faible", "Micro très fort / bruit élevé"),
-                            ].into_iter().map(|(val, label, hint)| {
-                                let is_sel = (self.vad_threshold - val).abs() < 0.002;
-                                div()
-                                    .flex_1()
-                                    .id(SharedString::from(format!("vad-th-{:.3}", val)))
-                                    .cursor_pointer()
-                                    .p_3()
-                                    .rounded(px(8.))
-                                    .map(|this| {
-                                        if is_sel {
-                                            this.bg(rgba_hex(0x1e3a5f)).border_1().border_color(ACCENT_CYAN)
-                                        } else {
-                                            this.bg(rgba_hex(0x1a1a1e)).border_1().border_color(BORDER_SUBTLE).hover(|s| s.bg(BG_CARD_HOVER))
-                                        }
-                                    })
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                        this.vad_threshold = val;
-                                        let mut cfg = this.state.config.blocking_write();
-                                        cfg.audio.vad_threshold = val;
-                                        let _ = cfg.save_default();
-                                        window.push_notification(Notification::info(format!("Sensibilité VAD ajustée à {:.1}%", val * 100.0)), cx);
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .child(div().text_xs().font_semibold().text_color(if is_sel { ACCENT_CYAN } else { TEXT_MAIN }).child(label))
-                                            .child(div().text_xs().text_color(TEXT_MUTED).child(hint)),
-                                    )
-                            })),
-                    ),
+                    .child(h_flex().items_stretch().gap_3().children(threshold_opts.into_iter().map(|(val, title, hint)| {
+                        option_card(
+                            SharedString::from(format!("vad-th-{:.3}", val)),
+                            title,
+                            hint,
+                            (self.vad_threshold - val).abs() < 0.002,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_vad_threshold(val, cx)))
+                    }))),
             )
             .child(
-                // Section 4: Silence de Fin de Phrase
-                v_flex()
-                    .p_5()
-                    .rounded(px(14.))
-                    .bg(BG_CARD)
-                    .border_1()
-                    .border_color(BORDER_DARK)
-                    .gap_3()
+                card()
                     .child(
                         h_flex()
                             .justify_between()
                             .items_center()
                             .child(
                                 v_flex()
-                                    .child(div().text_sm().font_semibold().text_color(TEXT_MAIN).child("Silence de Fin de Phrase (Coupure de segment)"))
-                                    .child(div().text_xs().text_color(TEXT_MUTED).child("Durée de silence requise pour clore une phrase et lancer la transcription.")),
+                                    .child(section_title("Silence de fin de phrase"))
+                                    .child(div().text_xs().text_color(TEXT_MUTED).child("Pause avant d'afficher la phrase")),
                             )
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(8.))
-                                    .bg(rgba_hex(0x1e2e1e))
-                                    .border_1()
-                                    .border_color(ACCENT_GREEN)
-                                    .text_xs()
-                                    .font_bold()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(ACCENT_GREEN)
-                                    .child(format!("{} ms", self.vad_silence_ms)),
-                            ),
+                            .child(value_chip(format!("{} ms", self.vad_silence_ms))),
                     )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .children([
-                                (400u64, "400 ms - Rapide", "Réactivité maximale streaming"),
-                                (700u64, "700 ms - Recommandé", "Rythme naturel de parole"),
-                                (1000u64, "1000 ms - Fluide", "Permet des pauses courtes"),
-                                (1500u64, "1500 ms - Phrases longues", "Regroupe les longues phrases"),
-                            ].into_iter().map(|(val, label, hint)| {
-                                let is_sel = self.vad_silence_ms == val;
-                                div()
-                                    .flex_1()
-                                    .id(SharedString::from(format!("vad-sil-{}", val)))
-                                    .cursor_pointer()
-                                    .p_3()
-                                    .rounded(px(8.))
-                                    .map(|this| {
-                                        if is_sel {
-                                            this.bg(rgba_hex(0x163520)).border_1().border_color(ACCENT_GREEN)
-                                        } else {
-                                            this.bg(rgba_hex(0x1a1a1e)).border_1().border_color(BORDER_SUBTLE).hover(|s| s.bg(BG_CARD_HOVER))
-                                        }
-                                    })
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                        this.vad_silence_ms = val;
-                                        let mut cfg = this.state.config.blocking_write();
-                                        cfg.audio.vad_silence_duration_ms = val;
-                                        let _ = cfg.save_default();
-                                        window.push_notification(Notification::info(format!("Silence de fin de phrase : {} ms", val)), cx);
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .child(div().text_xs().font_semibold().text_color(if is_sel { ACCENT_GREEN } else { TEXT_MAIN }).child(label))
-                                            .child(div().text_xs().text_color(TEXT_MUTED).child(hint)),
-                                    )
-                            })),
-                    ),
+                    .child(h_flex().items_stretch().gap_3().children(silence_opts.into_iter().map(|(val, title, hint)| {
+                        option_card(SharedString::from(format!("vad-sil-{}", val)), title, hint, self.vad_silence_ms == val)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_vad_silence(val, cx)))
+                    }))),
             )
             .child(
-                // Section 5: Durée Minimale & Maximale de Parole
                 h_flex()
                     .gap_5()
                     .child(
-                        // Durée min de parole
-                        v_flex()
+                        card()
                             .flex_1()
-                            .p_5()
-                            .rounded(px(14.))
-                            .bg(BG_CARD)
-                            .border_1()
-                            .border_color(BORDER_DARK)
-                            .gap_3()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(div().text_sm().font_semibold().text_color(TEXT_MAIN).child("Durée Minimale de Parole"))
-                                    .child(div().text_xs().font_bold().font_family(cx.theme().mono_font_family.clone()).text_color(TEXT_MUTED).child(format!("{} ms", self.vad_min_speech_ms))),
-                            )
-                            .child(div().text_xs().text_color(TEXT_MUTED).child("Filtre les bruits brefs (toux, clics souris, frappe clavier)."))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .children([
-                                        (200u64, "200 ms"),
-                                        (350u64, "350 ms (Recommandé)"),
-                                        (500u64, "500 ms"),
-                                    ].into_iter().map(|(val, label)| {
-                                        let is_sel = self.vad_min_speech_ms == val;
-                                        div()
-                                            .flex_1()
-                                            .id(SharedString::from(format!("vad-min-{}", val)))
-                                            .cursor_pointer()
-                                            .p_2p5()
-                                            .rounded(px(6.))
-                                            .map(|this| {
-                                                if is_sel {
-                                                    this.bg(rgba_hex(0x1e3a5f)).border_1().border_color(ACCENT_CYAN)
-                                                } else {
-                                                    this.bg(rgba_hex(0x1a1a1e)).border_1().border_color(BORDER_SUBTLE).hover(|s| s.bg(BG_CARD_HOVER))
-                                                }
-                                            })
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                                this.vad_min_speech_ms = val;
-                                                let mut cfg = this.state.config.blocking_write();
-                                                cfg.audio.vad_min_speech_ms = val;
-                                                let _ = cfg.save_default();
-                                                window.push_notification(Notification::info(format!("Durée min de parole : {} ms", val)), cx);
-                                                cx.notify();
-                                            }))
-                                            .child(div().text_center().text_xs().font_semibold().text_color(if is_sel { ACCENT_CYAN } else { TEXT_BODY }).child(label))
-                                    })),
-                            ),
+                            .child(section_title("Durée minimale"))
+                            .child(div().text_xs().text_color(TEXT_MUTED).child("Ignore toux et clics."))
+                            .child(h_flex().gap_2().children(min_opts.into_iter().map(|(val, label)| {
+                                option_card(SharedString::from(format!("vad-min-{}", val)), label, "", self.vad_min_speech_ms == val)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.vad_min_speech_ms = val;
+                                        let mut cfg = this.state.config.blocking_write();
+                                        cfg.audio.vad_min_speech_ms = val;
+                                        let _ = cfg.save_default();
+                                        cx.notify();
+                                    }))
+                            }))),
                     )
                     .child(
-                        // Durée max continue
-                        v_flex()
+                        card()
                             .flex_1()
-                            .p_5()
-                            .rounded(px(14.))
-                            .bg(BG_CARD)
-                            .border_1()
-                            .border_color(BORDER_DARK)
-                            .gap_3()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(div().text_sm().font_semibold().text_color(TEXT_MAIN).child("Durée Maximale par Segment"))
-                                    .child(div().text_xs().font_bold().font_family(cx.theme().mono_font_family.clone()).text_color(TEXT_MUTED).child(format!("{} s", self.vad_max_speech_ms / 1000))),
-                            )
-                            .child(div().text_xs().text_color(TEXT_MUTED).child("Force le découpage et l'envoi en cas de parole continue sans pause."))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .children([
-                                        (8000u64, "8 s"),
-                                        (15000u64, "15 s (Recommandé)"),
-                                        (25000u64, "25 s"),
-                                    ].into_iter().map(|(val, label)| {
-                                        let is_sel = self.vad_max_speech_ms == val;
-                                        div()
-                                            .flex_1()
-                                            .id(SharedString::from(format!("vad-max-{}", val)))
-                                            .cursor_pointer()
-                                            .p_2p5()
-                                            .rounded(px(6.))
-                                            .map(|this| {
-                                                if is_sel {
-                                                    this.bg(rgba_hex(0x1e3a5f)).border_1().border_color(ACCENT_CYAN)
-                                                } else {
-                                                    this.bg(rgba_hex(0x1a1a1e)).border_1().border_color(BORDER_SUBTLE).hover(|s| s.bg(BG_CARD_HOVER))
-                                                }
-                                            })
-                                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                                this.vad_max_speech_ms = val;
-                                                let mut cfg = this.state.config.blocking_write();
-                                                cfg.audio.vad_max_speech_ms = val;
-                                                let _ = cfg.save_default();
-                                                window.push_notification(Notification::info(format!("Durée max de segment : {} s", val / 1000)), cx);
-                                                cx.notify();
-                                            }))
-                                            .child(div().text_center().text_xs().font_semibold().text_color(if is_sel { ACCENT_CYAN } else { TEXT_BODY }).child(label))
-                                    })),
-                            ),
+                            .child(section_title("Durée maximale"))
+                            .child(div().text_xs().text_color(TEXT_MUTED).child("Coupe si on parle sans pause."))
+                            .child(h_flex().gap_2().children(max_opts.into_iter().map(|(val, label)| {
+                                option_card(SharedString::from(format!("vad-max-{}", val)), label, "", self.vad_max_speech_ms == val)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.vad_max_speech_ms = val;
+                                        let mut cfg = this.state.config.blocking_write();
+                                        cfg.audio.vad_max_speech_ms = val;
+                                        let _ = cfg.save_default();
+                                        cx.notify();
+                                    }))
+                            }))),
                     ),
             )
     }
@@ -2965,6 +2412,7 @@ impl VoiceBridgeApp {
     fn render_incrustation_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let port = self.state.config.blocking_read().server.port;
         let obs_url = format!("http://127.0.0.1:{}/obs", port);
+        let mono = self.mono(cx);
 
         v_flex()
             .size_full()
@@ -2972,104 +2420,56 @@ impl VoiceBridgeApp {
             .gap_5()
             .overflow_y_scrollbar()
             .child(
-                // OBS Preview Card
                 v_flex()
                     .p_6()
-                    .rounded(px(16.))
-                    .bg(rgba_hex(0x0a0a0d))
-                    .border_1()
-                    .border_color(ACCENT_CYAN)
+                    .bg(GREY)
+                    .border_2()
+                    .border_color(INK)
+                    .shadow(hard_shadow(4.))
                     .gap_4()
                     .items_center()
-                    .justify_center()
-                    .child(
-                        div().text_xs().font_bold().text_color(ACCENT_CYAN).child("APERÇU EN DIRECT DU SOUS-TITRE OBS"),
-                    )
+                    .child(div().text_xs().font_bold().text_color(INK).child("APERÇU DU SOUS-TITRE DANS OBS"))
                     .child(
                         v_flex()
                             .w(px(640.))
                             .p_4()
-                            .rounded(px(12.))
-                            .bg(rgba_hex(0x000000))
-                            .border_1()
-                            .border_color(ACCENT_CYAN)
+                            .bg(WHITE)
+                            .border_2()
+                            .border_color(INK)
                             .gap_2()
                             .items_center()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_bold()
-                                    .text_color(TEXT_MAIN)
-                                    .child(self.latest_source_text.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_medium()
-                                    .text_color(rgba_hex(0x38bdf8))
-                                    .child(self.latest_trans_text.clone()),
-                            ),
+                            .child(div().text_xl().font_bold().text_color(INK).child(self.latest_source_text.clone()))
+                            .child(div().text_lg().font_medium().text_color(BLUE).child(self.latest_trans_text.clone())),
                     ),
             )
             .child(
-                // Action Buttons
                 h_flex()
                     .gap_4()
                     .child(
-                        div()
-                            .id("btn-copy-obs-incrust")
-                            .cursor_pointer()
-                            .px_5()
-                            .py_3()
-                            .rounded(px(10.))
-                            .bg(rgba_hex(0x1e3a5f))
-                            .border_1()
-                            .border_color(ACCENT_CYAN)
-                            .hover(|s| s.bg(rgba_hex(0x2563eb)))
-                            .on_click(cx.listener(Self::copy_obs_url))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(Icon::new(IconName::Copy).small().text_color(TEXT_MAIN))
-                                    .child(div().text_sm().font_semibold().text_color(TEXT_MAIN).child(format!("Copier l'URL OBS ({})", obs_url))),
-                            ),
+                        btn("btn-copy-obs-incrust", "Copier le lien OBS", Btn::Primary)
+                            .child(Icon::new(IconName::Copy).small().text_color(WHITE))
+                            .flex_row_reverse()
+                            .on_click(cx.listener(Self::copy_obs_url)),
                     )
                     .child(
-                        div()
-                            .id("btn-send-test-sub")
-                            .cursor_pointer()
-                            .px_5()
-                            .py_3()
-                            .rounded(px(10.))
-                            .bg(rgba_hex(0x166534))
-                            .border_1()
-                            .border_color(ACCENT_GREEN)
-                            .hover(|s| s.bg(rgba_hex(0x15803d)))
-                            .on_click(cx.listener(Self::send_test_subtitle))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(Icon::new(IconName::Play).small().text_color(TEXT_MAIN))
-                                    .child(div().text_sm().font_semibold().text_color(TEXT_MAIN).child("Envoyer un sous-titre de test à OBS")),
-                            ),
+                        btn("btn-send-test-sub", "Envoyer un test", Btn::Neutral)
+                            .child(Icon::new(IconName::Play).small().text_color(INK))
+                            .flex_row_reverse()
+                            .on_click(cx.listener(Self::send_test_subtitle)),
                     ),
             )
             .child(
-                // Instructions Card
-                v_flex()
-                    .p_5()
-                    .rounded(px(14.))
-                    .bg(BG_CARD)
-                    .border_1()
-                    .border_color(BORDER_DARK)
+                card()
                     .gap_2()
-                    .child(div().text_sm().font_semibold().text_color(TEXT_MAIN).child("Comment ajouter dans OBS Studio :"))
-                    .child(div().text_xs().text_color(TEXT_MUTED).child("1. Dans OBS, ajoutez une source de type 'Navigateur' (Browser Source)."))
-                    .child(div().text_xs().text_color(TEXT_MUTED).child(format!("2. Collez l'URL : {}", obs_url)))
-                    .child(div().text_xs().text_color(TEXT_MUTED).child("3. Définissez la taille sur 1920 x 1080 (le fond est 100% transparent par défaut)."))
-                    .child(div().text_xs().text_color(TEXT_MUTED).child("4. Vos sous-titres apparaîtront en direct avec animations fluides 120 FPS !")),
+                    .child(section_title("Ajouter dans OBS Studio"))
+                    .child(div().text_sm().text_color(INK).child("1. Ajoutez une source « Navigateur »."))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(div().text_sm().text_color(INK).child("2. Collez le lien :"))
+                            .child(div().text_sm().font_family(mono).text_color(BLUE).child(obs_url)),
+                    )
+                    .child(div().text_sm().text_color(INK).child("3. Taille 1920 × 1080. Le fond est transparent.")),
             )
     }
 
@@ -3077,12 +2477,15 @@ impl VoiceBridgeApp {
     // RENDER: FOOTER / STATUS BAR
     // ═══════════════════════════════════════════════════════════════
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let port = self.state.config.blocking_read().server.port;
-        let hw_label = crate::stt::active_hardware_summary(
-            self.use_gpu,
-            &self.gpu_backend,
-            self.gpu_device,
-        );
+        let mono = self.mono(cx);
+        let hw = if self.gpu_in_use() {
+            self.gpu_devices
+                .first()
+                .map(|g| g.description.clone())
+                .unwrap_or_else(|| "Carte graphique".to_string())
+        } else {
+            format!("Processeur · {} threads", self.n_threads)
+        };
 
         h_flex()
             .w_full()
@@ -3090,42 +2493,283 @@ impl VoiceBridgeApp {
             .justify_between()
             .px_6()
             .py_2()
-            .bg(BG_MAIN)
-            .border_t_1()
-            .border_color(BORDER_SUBTLE)
+            .bg(PAPER)
+            .border_t_2()
+            .border_color(INK)
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().size(px(5.)).rounded_full().bg(ACCENT_GREEN))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(TEXT_DIM)
-                            .child(format!("{} · {} Threads CPU", hw_label, self.n_threads)),
-                    ),
+                    .child(div().size(px(6.)).bg(INK))
+                    .child(div().text_xs().font_family(mono.clone()).text_color(TEXT_MUTED).child(format!("Prêt · {hw}"))),
             )
             .child(
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(TEXT_DIM)
-                            .child(format!("OBS: http://127.0.0.1:{}/obs", port)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(TEXT_DIM)
-                            .child("VoiceBridge"),
-                    ),
+                    .child(div().text_xs().font_family(mono).text_color(TEXT_MUTED).child("Incrustation prête"))
+                    .child(div().text_xs().font_medium().text_color(TEXT_MUTED).child("VoiceBridge")),
             )
     }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// STYLE HELPERS ("encre, papier, une couleur")
+// ═══════════════════════════════════════════════════════════════
+type ClickFn = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+struct MenuItem {
+    id: String,
+    title: String,
+    hint: String,
+    right: String,
+    selected: bool,
+    on_pick: ClickFn,
+}
+
+const WHISPER_CHOICES: &[(&str, &str, &str)] = &[
+    ("whisper_tiny", "Tiny", "Le plus léger"),
+    ("whisper_base", "Base", "Rapide"),
+    ("whisper_small", "Small", "Équilibré"),
+    ("whisper_medium", "Medium", "Plus précis, plus lent"),
+    ("whisper_turbo_q5", "Turbo", "Recommandé · rapide et précis"),
+    ("whisper_large_v3", "Large", "Le plus précis, très lourd"),
+];
+
+const HIBIKI_CHOICES: &[(&str, &str, &str)] = &[
+    (crate::stt::models::HIBIKI_1B_MODEL_ID, "Standard", "Plus léger"),
+    (crate::stt::models::HIBIKI_2B_MODEL_ID, "Grand", "Plus précis, plus lourd"),
+];
+
+const SOURCE_LANGUAGES: &[(&str, &str)] = &[
+    ("auto", "Détection automatique"),
+    ("fr", "Français"),
+    ("en", "Anglais"),
+    ("es", "Espagnol"),
+    ("de", "Allemand"),
+    ("it", "Italien"),
+    ("ja", "Japonais"),
+    ("zh", "Chinois"),
+    ("pt", "Portugais"),
+    ("ru", "Russe"),
+    ("ar", "Arabe"),
+    ("ko", "Coréen"),
+];
+
+const TARGET_LANGUAGES: &[(&str, &str)] = &[
+    ("en", "Anglais"),
+    ("fr", "Français"),
+    ("es", "Espagnol"),
+    ("de", "Allemand"),
+    ("it", "Italien"),
+    ("ja", "Japonais"),
+    ("zh", "Chinois"),
+    ("pt", "Portugais"),
+    ("ru", "Russe"),
+    ("ar", "Arabe"),
+    ("ko", "Coréen"),
+];
+
+fn format_size(mb: u32) -> String {
+    if mb >= 1000 {
+        format!("{:.1} Go", mb as f32 / 1000.0).replace('.', ",")
+    } else if mb > 0 {
+        format!("{} Mo", mb)
+    } else {
+        String::new()
+    }
+}
+
+/// Offset shadow with no blur: the "paper cut-out" look.
+fn hard_shadow(d: f32) -> Vec<BoxShadow> {
+    vec![BoxShadow::new(px(d), px(d), INK.into())]
+}
+
+fn card() -> Div {
+    v_flex()
+        .w_full()
+        .bg(WHITE)
+        .border_2()
+        .border_color(INK)
+        .shadow(hard_shadow(4.))
+        .p_5()
+        .gap_4()
+}
+
+fn section_title(title: &'static str) -> Div {
+    div().text_base().font_semibold().text_color(INK).child(title)
+}
+
+fn info_dot(id: &'static str, tip: &'static str) -> impl IntoElement {
+    div()
+        .id(id)
+        .size(px(16.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .border_color(TEXT_MUTED)
+        .text_size(px(10.))
+        .font_bold()
+        .text_color(TEXT_MUTED)
+        .cursor_pointer()
+        .child("i")
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+}
+
+fn title_with_info(title: &'static str, id: &'static str, tip: &'static str) -> impl IntoElement {
+    h_flex().gap_1p5().items_center().child(section_title(title)).child(info_dot(id, tip))
+}
+
+fn title_with_info_sm(title: &'static str, id: &'static str, tip: &'static str) -> impl IntoElement {
+    h_flex()
+        .gap_1p5()
+        .items_center()
+        .child(div().text_sm().font_semibold().text_color(INK).child(title))
+        .child(info_dot(id, tip))
+}
+
+#[derive(Clone, Copy)]
+enum Btn {
+    Primary,
+    Danger,
+    Neutral,
+    Ghost,
+}
+
+fn btn_colors(kind: Btn) -> (Rgba, Rgba) {
+    match kind {
+        Btn::Primary => (BLUE, WHITE),
+        Btn::Danger => (RED, WHITE),
+        Btn::Neutral => (GREY, INK),
+        Btn::Ghost => (WHITE, INK),
+    }
+}
+
+fn btn(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Btn) -> Stateful<Div> {
+    let (bg, fg) = btn_colors(kind);
+    h_flex()
+        .id(id)
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .px_4()
+        .py_1p5()
+        .bg(bg)
+        .border_2()
+        .border_color(INK)
+        .shadow(hard_shadow(3.))
+        .cursor_pointer()
+        .active(|s| s.shadow(Vec::new()))
+        .text_sm()
+        .font_semibold()
+        .text_color(fg)
+        .child(label.into())
+}
+
+fn btn_sm(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Btn) -> Stateful<Div> {
+    let (bg, fg) = btn_colors(kind);
+    h_flex()
+        .id(id)
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .px_3()
+        .py_1()
+        .bg(bg)
+        .border_2()
+        .border_color(INK)
+        .shadow(hard_shadow(2.))
+        .cursor_pointer()
+        .active(|s| s.shadow(Vec::new()))
+        .text_xs()
+        .font_semibold()
+        .text_color(fg)
+        .child(label.into())
+}
+
+fn option_card(id: impl Into<ElementId>, title: &'static str, hint: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+    let hint: SharedString = hint.into();
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .p_3()
+        .cursor_pointer()
+        .border_2()
+        .border_color(if selected { BLUE } else { GREY })
+        .bg(if selected { BLUE_TINT } else { WHITE })
+        .when(!selected, |el| el.hover(|s| s.border_color(INK)))
+        .child(
+            v_flex()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(if selected { BLUE } else { INK })
+                        .child(title),
+                )
+                .when(!hint.is_empty(), |el| el.child(div().text_xs().text_color(TEXT_MUTED).child(hint))),
+        )
+}
+
+fn segmented(items: Vec<(String, &'static str, bool, ClickFn)>) -> impl IntoElement {
+    let n = items.len();
+    h_flex()
+        .w_full()
+        .bg(WHITE)
+        .border_2()
+        .border_color(INK)
+        .children(items.into_iter().enumerate().map(move |(i, (id, label, sel, on_click))| {
+            div()
+                .id(SharedString::from(id))
+                .flex_1()
+                .py_1p5()
+                .flex()
+                .justify_center()
+                .cursor_pointer()
+                .when(i + 1 < n, |d| d.border_r_2().border_color(INK))
+                .bg(if sel { BLUE } else { WHITE })
+                .when(!sel, |d| d.hover(|s| s.bg(PAPER)))
+                .text_sm()
+                .font_semibold()
+                .text_color(if sel { WHITE } else { INK })
+                .on_click(on_click)
+                .child(label)
+        }))
+}
+
+fn toggle(id: &'static str, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .w(px(46.))
+        .h(px(26.))
+        .p(px(3.))
+        .flex()
+        .items_center()
+        .when(on, |d| d.justify_end())
+        .bg(if on { BLUE } else { GREY })
+        .border_2()
+        .border_color(INK)
+        .cursor_pointer()
+        .child(div().size(px(14.)).bg(WHITE).border_1().border_color(INK))
+}
+
+/// Windows 95 style progress bar made of blocks.
+fn block_progress(pct: f32, blocks: usize) -> impl IntoElement {
+    let filled = ((pct.clamp(0.0, 100.0) / 100.0) * blocks as f32).round() as usize;
+    h_flex()
+        .w_full()
+        .gap(px(3.))
+        .p(px(3.))
+        .bg(WHITE)
+        .border_2()
+        .border_color(INK)
+        .children((0..blocks).map(move |i| div().flex_1().h(px(12.)).when(i < filled, |d| d.bg(BLUE))))
 }
 
 impl Focusable for VoiceBridgeApp {
@@ -3138,7 +2782,7 @@ impl Render for VoiceBridgeApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
-            .bg(BG_MAIN)
+            .bg(PAPER)
             .child(self.render_titlebar(cx))
             .child(self.render_action_row(cx))
             .child(self.render_tabs_bar(cx))
@@ -3346,7 +2990,7 @@ pub fn run_gui(
 
     app.run(move |cx| {
         gpui_kit::init(cx);
-        gpui_kit::component::theme::Theme::change(gpui_kit::component::theme::ThemeMode::Dark, None, cx);
+        gpui_kit::component::theme::Theme::change(gpui_kit::component::theme::ThemeMode::Light, None, cx);
 
         let state_for_quit = state.clone();
         cx.on_app_quit(move |_| {
