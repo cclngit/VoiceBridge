@@ -19,8 +19,9 @@ on:
           - cuda
           - cpu
 
+# Read-only by default; only the jobs that push a tag or publish a release get write.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -40,6 +41,8 @@ jobs:
       && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
       && !contains(github.event.head_commit.message, '[skip release]')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # commit the version bump and push the tag
     concurrency:
       group: version-bump
       cancel-in-progress: false
@@ -48,7 +51,7 @@ jobs:
       version: ${{ steps.bump.outputs.version }}
     steps:
       - name: Checkout branch tip
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.ref_name }}
           fetch-depth: 0
@@ -145,9 +148,10 @@ jobs:
 
     steps:
       - name: Checkout repository (the new release tag when one was just created)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.version.outputs.tag }}
+          persist-credentials: false
 
       - name: Install Linux system dependencies (x86_64 & ARM64)
         if: runner.os == 'Linux'
@@ -187,12 +191,12 @@ jobs:
 
       - name: Setup NASM on Windows x86_64 (for aws-lc-sys)
         if: matrix.target == 'x86_64-pc-windows-msvc'
-        uses: ilammy/setup-nasm@v1
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
 
       # Pushes have no inputs: they build the default (cuda,vulkan) backend.
       - name: Setup NVIDIA CUDA Toolkit on Windows x86_64 (when CUDA backend is selected)
         if: matrix.target == 'x86_64-pc-windows-msvc' && (inputs.windows_gpu_backend == '' || contains(inputs.windows_gpu_backend, 'cuda'))
-        uses: Jimver/cuda-toolkit@v0.2.36
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
         with:
           # 12.8+ is needed for Blackwell (RTX 50xx) device code in whisper.cpp (120a-real).
           cuda: "12.9.1"
@@ -217,7 +221,7 @@ jobs:
 
       - name: Setup MSVC Developer Environment on Windows
         if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: ${{ matrix.target == 'aarch64-pc-windows-msvc' && 'arm64' || 'x64' }}
 
@@ -497,18 +501,20 @@ jobs:
 
       - name: Install Rust stable toolchain (single target)
         if: ${{ !matrix.universal_macos }}
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Install Rust stable toolchain (macOS Universal arm64 + x86_64)
         if: ${{ matrix.universal_macos }}
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo registry and target build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Includes the pinned shaderc build: ggml-vulkan shaders are compiled inside the cached
           # whisper-rs-sys output, so a glslc change must not reuse it.
@@ -718,7 +724,7 @@ jobs:
           if (-not (Select-String -Path $out -Pattern "Candle .* OK" -Quiet)) { throw "--probe-gpu did not report a working Candle device" }
 
       - name: Upload CI package artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.pkg_glob }}
@@ -735,12 +741,13 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.version.outputs.tag }}
+          persist-credentials: false
 
       - name: Download all packaged installers (.dmg, .deb, .exe)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
           merge-multiple: true
@@ -751,8 +758,37 @@ jobs:
           ls -lh
           sha256sum VoiceBridge-* | tee SHA256SUMS.txt
 
+      # The app installs an update only if SHA256SUMS.txt carries a valid Ed25519
+      # signature from this key (public half: packaging/update_signing_key.pub).
+      # Without the secret the release stops here: nothing unsigned is published.
+      - name: Sign SHA256SUMS.txt (Ed25519)
+        working-directory: release-assets
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UPDATE_SIGNING_KEY}" ]; then
+            echo "::error::Secret UPDATE_SIGNING_KEY absent : impossible de signer la release (voir docs/RELEASING.md)."
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/update_signing_key.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key"
+          # Must be the key whose public half ships in the app, or every update is refused.
+          actual=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
+          expected=$(tr -d ' \r\n' < ../packaging/update_signing_key.pub)
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::UPDATE_SIGNING_KEY ne correspond pas à packaging/update_signing_key.pub."
+            exit 1
+          fi
+          openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/update_signing_pub.pem"
+          openssl pkeyutl -verify -rawin -pubin -inkey "$RUNNER_TEMP/update_signing_pub.pem" \
+            -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ needs.version.outputs.tag || github.ref_name }}
           name: VoiceBridge ${{ needs.version.outputs.tag || github.ref_name }}
@@ -760,5 +796,6 @@ jobs:
           files: |
             release-assets/VoiceBridge-*
             release-assets/SHA256SUMS.txt
+            release-assets/SHA256SUMS.txt.sig
           fail_on_unmatched_files: true
           generate_release_notes: true

@@ -16,6 +16,10 @@
 # Kyutai / Hibiki / MADLAD model directories
 /models/*/
 
+# Signing keys never go in the repository
+*.pem
+*.key
+
 # Temporary & runtime files
 *.wav
 *.mp3

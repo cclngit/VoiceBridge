@@ -178,9 +178,16 @@ impl AudioCapture {
         });
         let source_name = req.source.clone();
         let failed = req.failed.clone();
-        let err_fn = move |err| {
-            tracing::error!("Erreur du flux audio « {} » : {}", source_name, err);
-            failed.store(true, Ordering::Relaxed);
+        let mut last_glitch_log: Option<std::time::Instant> = None;
+        let err_fn = move |err: cpal::Error| {
+            if stream_error_is_fatal(err.kind()) {
+                tracing::error!("Erreur du flux audio « {} » : {}", source_name, err);
+                failed.store(true, Ordering::Relaxed);
+            } else if last_glitch_log.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(30)) {
+                // Glitches (xruns, rerouting) keep the stream running: no reopen, quiet log.
+                tracing::warn!("Petite coupure du flux audio « {} » : {}", source_name, err);
+                last_glitch_log = Some(std::time::Instant::now());
+            }
         };
 
         let stream = match sample_format {
@@ -249,5 +256,26 @@ impl AudioCapture {
 
     pub fn set_active(&self, active: bool) {
         self.is_running.store(active, Ordering::Relaxed);
+    }
+}
+
+/// Whether a stream error means the stream stopped (the hub then reopens it). Xruns
+/// and automatic rerouting only cause a glitch: reopening would cut more audio.
+fn stream_error_is_fatal(kind: cpal::ErrorKind) -> bool {
+    !matches!(kind, cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_glitches_do_not_reopen_the_device() {
+        assert!(!stream_error_is_fatal(cpal::ErrorKind::Xrun));
+        assert!(!stream_error_is_fatal(cpal::ErrorKind::DeviceChanged));
+        assert!(!stream_error_is_fatal(cpal::ErrorKind::RealtimeDenied));
+        assert!(stream_error_is_fatal(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(stream_error_is_fatal(cpal::ErrorKind::StreamInvalidated));
+        assert!(stream_error_is_fatal(cpal::ErrorKind::BackendError));
     }
 }

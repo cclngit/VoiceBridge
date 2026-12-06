@@ -221,6 +221,38 @@ impl WhisperEngine {
         self.n_threads = n_threads.max(1) as i32;
     }
 
+    /// Free the model (VRAM / RAM) while a live engine does the recognition. The
+    /// settings are kept and `ensure_loaded` brings the model back.
+    pub fn release(&mut self) {
+        if self.inner.take().is_some() {
+            tracing::info!("Whisper déchargé pendant le mode en direct : mémoire GPU libérée.");
+        }
+    }
+
+    /// Load the model again when it was released (or could not be loaded at startup).
+    pub fn ensure_loaded(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.shutting_down {
+            return Err("WhisperEngine is shutting down".into());
+        }
+        if self.inner.is_some() {
+            return Ok(());
+        }
+        if !Path::new(&self.model_path).is_file() {
+            return Err(format!("modèle Whisper introuvable ({})", self.model_path).into());
+        }
+        let (gpu, dev, label) = crate::stt::resolve_gpu_selection(self.use_gpu, &self.gpu_backend, self.gpu_device);
+        let mut params = WhisperContextParameters::default();
+        params.use_gpu(gpu);
+        params.gpu_device(dev);
+        params.flash_attn(gpu && self.flash_attn);
+        let (inner, hw) = Self::load_context(&self.model_path, params, gpu, label)?;
+        self.inner = Some(inner);
+        self.active_hw_label = hw;
+        self.model_name = format_whisper_display_name(&self.model_path, &self.active_hw_label);
+        tracing::info!("Whisper rechargé ({}).", self.model_name);
+        Ok(())
+    }
+
     pub fn apply_hardware_settings(
         &mut self,
         use_gpu: bool,
@@ -230,6 +262,14 @@ impl WhisperEngine {
         n_threads: usize,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.n_threads = n_threads.max(1) as i32;
+        if self.inner.is_none() {
+            // Released (live mode) or never loaded: remember the settings, load later.
+            self.use_gpu = use_gpu;
+            self.gpu_backend = gpu_backend.to_string();
+            self.gpu_device = gpu_device;
+            self.flash_attn = flash_attn;
+            return Ok(());
+        }
         let current_path = self.model_path.clone();
         self.reload_model_with_gpu_options(&current_path, use_gpu, gpu_backend, gpu_device, flash_attn)
     }
@@ -578,6 +618,34 @@ pub fn extract_speaker_if_present(text: &str) -> (Option<String>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unloaded_engine(path: &str) -> WhisperEngine {
+        WhisperEngine::unloaded(path, "auto", 4, true, "cuda", 0, true)
+    }
+
+    #[test]
+    fn released_whisper_keeps_its_settings_without_loading() {
+        let mut engine = unloaded_engine("models/__absent__.bin");
+        engine.release();
+        assert!(!engine.is_loaded());
+        // A hardware change while released must not load the model.
+        engine.apply_hardware_settings(false, "vulkan", 1, false, 2).unwrap();
+        assert!(!engine.is_loaded());
+        assert!(!engine.use_gpu);
+        assert_eq!(engine.gpu_backend, "vulkan");
+        assert_eq!(engine.gpu_device, 1);
+        assert_eq!(engine.model_path(), "models/__absent__.bin");
+    }
+
+    #[test]
+    fn missing_model_is_an_error_not_a_crash() {
+        let mut engine = unloaded_engine("models/__absent__.bin");
+        let err = engine.ensure_loaded().unwrap_err().to_string();
+        assert!(err.contains("introuvable"), "{err}");
+        assert!(engine.transcribe(&[0.0; 160], None, false).is_err());
+        engine.shutdown();
+        assert!(engine.ensure_loaded().is_err());
+    }
 
     #[test]
     fn speaker_tags_are_extracted() {

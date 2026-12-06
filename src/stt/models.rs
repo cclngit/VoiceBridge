@@ -243,6 +243,11 @@ pub const ENGINE_KYUTAI: &str = "kyutai_streaming";
 pub const ENGINE_HIBIKI: &str = "hibiki_streaming";
 pub const ENGINE_MADLAD: &str = "madlad";
 
+/// Live engines (one streaming session on the main source; Whisper is not used).
+pub fn is_live_engine(engine: &str) -> bool {
+    engine == ENGINE_KYUTAI || engine == ENGINE_HIBIKI
+}
+
 pub const KIND_STT: &str = "stt";
 pub const KIND_SPEECH_TRANSLATION: &str = "speech_translation";
 pub const KIND_TRANSLATION: &str = "translation";
