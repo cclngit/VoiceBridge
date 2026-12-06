@@ -704,11 +704,17 @@ jobs:
       # start and fall back cleanly, with only what the installer ships (no CUDA Toolkit on PATH).
       - name: Smoke test the installed app on Windows (no NVIDIA driver, no CUDA Toolkit)
         if: runner.os == 'Windows'
+        # A hang must fail fast instead of holding the release for the 6 h job limit.
+        timeout-minutes: 20
         shell: pwsh
         run: |
           $setup = Get-ChildItem "${{ matrix.pkg_glob }}" | Select-Object -First 1
           $dir = Join-Path $env:RUNNER_TEMP "vb-installed"
-          $proc = Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=$dir" -Wait -PassThru
+          # Not `-Wait`: it also waits for the processes the installer starts, and a silent
+          # install relaunches VoiceBridge, which keeps running. Wait for the installer only.
+          $proc = Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=$dir" -PassThru
+          $null = $proc.Handle # keep the handle so ExitCode is readable after exit
+          if (-not $proc.WaitForExit(600000)) { throw "Installer did not finish within 10 minutes" }
           if ($proc.ExitCode -ne 0) { throw "Installer exited with code $($proc.ExitCode)" }
           Get-ChildItem $dir -Filter *.dll | ForEach-Object { Write-Host "Installed $($_.Name)" }
           # A silent install relaunches the app (in-app updater path): stop that GUI instance.
