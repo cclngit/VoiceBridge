@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -8,18 +9,21 @@ use gpui_kit::component::{
     h_flex, v_flex,
     notification::Notification,
     scroll::ScrollableElement as _,
+    input::{Input, InputEvent, InputState},
     tooltip::Tooltip,
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
 };
 use gpui_kit::{
     anchored, deferred, div, img, prelude::FluentBuilder as _, px, relative, size, AnyElement, App,
-    AppContext as _, BoxShadow, ClickEvent, ClipboardItem, Context, Div, ElementId, FocusHandle,
+    AppContext as _, BoxShadow, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, MouseDownEvent, ParentElement as _, Render, Rgba,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, WindowBounds,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowBounds,
     WindowOptions,
 };
 
-use crate::audio::AudioDeviceManager;
+use crate::audio::{AudioDeviceManager, SourceStatus};
+use crate::config::{AudioConfig, AudioSourceConfig, ObsConfig, MAIN_SOURCE_ID};
+use crate::translate::support;
 use crate::server::{AppState, PipelineEvent};
 use crate::stt::models::{
     ENGINE_HIBIKI, ENGINE_KYUTAI, ENGINE_REMOTE, ENGINE_WHISPER, KIND_TRANSLATION, KYUTAI_STT_MODEL_ID,
@@ -110,7 +114,6 @@ pub struct VoiceBridgeApp {
     // Catalog & Devices
     models_catalog: Vec<ModelMetadata>,
     available_devices: Vec<String>,
-    selected_device: String,
 
     // GPU / CPU Hardware Acceleration configuration
     gpu_devices: Vec<GpuDeviceInfo>,
@@ -157,6 +160,14 @@ pub struct VoiceBridgeApp {
     advanced_tab: Option<GuiTab>,
     whisper_choice: String,
     hibiki_choice: String,
+
+    // Audio sources and OBS overlay, mirrored from the configuration
+    audio_cfg: AudioConfig,
+    obs_cfg: ObsConfig,
+    source_status: HashMap<String, SourceStatus>,
+    loopback_devices: Vec<String>,
+    name_inputs: HashMap<String, Entity<InputState>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl VoiceBridgeApp {
@@ -181,11 +192,6 @@ impl VoiceBridgeApp {
             .into_iter()
             .map(|d| d.name)
             .collect();
-        let selected_device = initial_cfg
-            .audio
-            .device_name
-            .clone()
-            .unwrap_or_else(|| state.audio_device.clone());
 
         let models_catalog = get_available_models();
         let gpu_devices = list_gpu_devices();
@@ -227,7 +233,6 @@ impl VoiceBridgeApp {
             history_entries: Vec::new(),
             models_catalog,
             available_devices: devices,
-            selected_device,
             gpu_devices,
             use_gpu: initial_cfg.stt.use_gpu,
             gpu_backend: initial_cfg.stt.gpu_backend.clone(),
@@ -257,6 +262,12 @@ impl VoiceBridgeApp {
             advanced_tab: None,
             whisper_choice,
             hibiki_choice,
+            audio_cfg: initial_cfg.audio.clone(),
+            obs_cfg: initial_cfg.obs.clone(),
+            source_status: HashMap::new(),
+            loopback_devices: AudioDeviceManager::list_loopback_devices().into_iter().map(|d| d.name).collect(),
+            name_inputs: HashMap::new(),
+            _subscriptions: Vec::new(),
         };
         app.check_for_updates(cx);
 
@@ -321,25 +332,52 @@ impl VoiceBridgeApp {
                     )
                 };
                 let engine_msg = state_clone.engine_message();
+                let (audio_cfg, obs_cfg) = {
+                    let cfg = state_clone.config.read().await;
+                    (cfg.audio.clone(), cfg.obs.clone())
+                };
+                let sources = state_clone.audio_sources_status();
 
                 let res = this.update(cx, |this, cx| {
+                    // Redraw only when something visible changed (not 20 times a
+                    // second while a game is running).
+                    let mut changed = !new_events.is_empty();
+                    macro_rules! sync {
+                        ($field:expr, $value:expr) => {{
+                            let value = $value;
+                            if $field != value {
+                                $field = value;
+                                changed = true;
+                            }
+                        }};
+                    }
+                    sync!(this.audio_cfg, audio_cfg);
+                    sync!(this.obs_cfg, obs_cfg);
+                    if sources_differ(&this.source_status, &sources) {
+                        changed = true;
+                    }
+                    this.source_status = sources;
+                    if (this.current_volume - vol).abs() > 0.002 {
+                        changed = true;
+                    }
                     this.current_volume = vol;
-                    this.is_recording = rec;
-                    this.is_downloading = dl.is_downloading;
-                    this.download_pct = dl.percent;
-                    this.download_msg = dl.status_message.clone();
-                    this.download_model_id = dl.model_id.clone();
+                    sync!(this.is_recording, rec);
+                    sync!(this.is_downloading, dl.is_downloading);
+                    sync!(this.download_pct, dl.percent);
+                    sync!(this.download_msg, dl.status_message.clone());
+                    sync!(this.download_model_id, dl.model_id.clone());
                     // Keep the GUI in sync with changes made from the web UI / background tasks.
-                    this.active_engine = engine;
-                    this.active_model_id = model_id;
-                    this.translation_engine = trans_engine;
-                    this.translation_llm_url = trans_url;
+                    sync!(this.active_engine, engine);
+                    sync!(this.active_model_id, model_id);
+                    sync!(this.translation_engine, trans_engine);
+                    sync!(this.translation_llm_url, trans_url);
                     if this.configured_source_lang != src || this.configured_target_lang != tgt {
                         this.configured_source_lang = src.clone();
                         this.configured_target_lang = tgt.clone();
                         this.latest_target_lang = tgt.to_uppercase();
+                        changed = true;
                     }
-                    this.engine_message = engine_msg;
+                    sync!(this.engine_message, engine_msg);
 
                     for evt in new_events {
                         // Streaming partials only carry the stream being produced.
@@ -367,7 +405,9 @@ impl VoiceBridgeApp {
                             }
                         }
                     }
-                    cx.notify();
+                    if changed {
+                        cx.notify();
+                    }
                 });
 
                 if res.is_err() {
@@ -464,6 +504,8 @@ impl VoiceBridgeApp {
 
         h_flex()
             .id("btn-update")
+            // The title bar is a window drag area: block it so the click reaches us.
+            .occlude()
             .gap_2()
             .items_center()
             .px_3()
@@ -543,7 +585,7 @@ impl VoiceBridgeApp {
 
     // Copy OBS Overlay URL to Clipboard
     fn copy_obs_url(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let port = self.state.config.blocking_read().server.port;
+        let port = self.state.http_port;
         let url = format!("http://127.0.0.1:{}/obs", port);
         cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
         window.push_notification(
@@ -572,26 +614,33 @@ impl VoiceBridgeApp {
 
     // Export history to SRT
     fn export_srt(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let mut srt = String::new();
-        for (i, entry) in self.history_entries.iter().rev().enumerate() {
-            let idx = i + 1;
-            let start = &entry.timestamp;
-            srt.push_str(&format!("{}\n{} --> {} [durée: {}ms]\n{}\n{}\n\n",
-                idx, start, start, entry.total_duration_ms, entry.original_text, entry.translated_text
-            ));
+        let entries: Vec<SrtEntry> = self
+            .history_entries
+            .iter()
+            .rev()
+            .map(|e| SrtEntry {
+                clock: e.timestamp.clone(),
+                original: e.original_text.clone(),
+                translated: e.translated_text.clone(),
+            })
+            .collect();
+        if entries.is_empty() {
+            window.push_notification(Notification::info("Rien à exporter pour le moment."), cx);
+            return;
         }
-
-        let out_path = PathBuf::from("subtitles.srt");
-        if std::fs::write(&out_path, srt).is_ok() {
-            window.push_notification(
-                Notification::info("Historique exporté avec succès dans subtitles.srt !"),
-                cx,
-            );
-        } else {
-            window.push_notification(
-                Notification::error("Erreur lors de l'exportation du fichier SRT."),
-                cx,
-            );
+        let name = format!("VoiceBridge-{}.srt", chrono::Local::now().format("%Y-%m-%d_%H-%M"));
+        let out_path = export_dir().join(name);
+        match std::fs::write(&out_path, build_srt(&entries)) {
+            Ok(()) => {
+                window.push_notification(
+                    Notification::info(format!("Sous-titres enregistrés : {}", out_path.display())),
+                    cx,
+                );
+                cx.reveal_path(&out_path);
+            }
+            Err(e) => {
+                window.push_notification(Notification::error(format!("Export SRT impossible : {e}")), cx);
+            }
         }
     }
 
@@ -884,6 +933,79 @@ impl VoiceBridgeApp {
         })
     }
 
+    /// Floating list shown under the element it is attached to.
+    fn render_menu_panel(&self, key: &'static str, items: Vec<MenuItem>, min_w: f32, cx: &mut Context<Self>) -> AnyElement {
+        let mono = self.mono(cx);
+        let close = self.close_menu_listener(key, cx);
+        let empty = items.is_empty();
+        let panel = deferred(
+            anchored().snap_to_window_with_margin(px(8.)).child(
+                v_flex()
+                    .id(SharedString::from(format!("menu-panel-{key}")))
+                    .occlude()
+                    .mt_1()
+                    .min_w(px(min_w))
+                    .max_h(px(380.))
+                    .overflow_y_scroll()
+                    .p_1()
+                    .gap_0p5()
+                    .bg(WHITE)
+                    .border_2()
+                    .border_color(INK)
+                    .shadow(hard_shadow(4.))
+                    .on_mouse_down_out(close)
+                    .when(empty, |el| {
+                        el.child(div().px_2p5().py_2().text_sm().text_color(TEXT_MUTED).child("Rien d'autre à ajouter pour le moment."))
+                    })
+                    .children(items.into_iter().map(|item| {
+                        let sel = item.selected;
+                        h_flex()
+                            .id(SharedString::from(format!("menu-{key}-{}", item.id)))
+                            .items_center()
+                            .gap_2()
+                            .px_2p5()
+                            .py_1p5()
+                            .cursor_pointer()
+                            .bg(if sel { BLUE_TINT } else { WHITE })
+                            .hover(|s| s.bg(if sel { BLUE_TINT } else { PAPER }))
+                            .on_click(item.on_pick)
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(BLUE)
+                                    .child(if sel { "✓" } else { "" }),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(if sel { BLUE } else { INK })
+                                            .child(item.title),
+                                    )
+                                    .when(!item.hint.is_empty(), |el| {
+                                        el.child(div().text_xs().text_color(TEXT_MUTED).child(item.hint))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .text_color(TEXT_MUTED)
+                                    .child(item.right),
+                            )
+                    })),
+            ),
+        )
+        .with_priority(1);
+        div().h_0().child(panel).into_any_element()
+    }
+
     /// A select box that opens a floating list under itself.
     fn render_dropdown(
         &self,
@@ -893,9 +1015,6 @@ impl VoiceBridgeApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let open = self.open_menu == Some(key);
-        let mono = self.mono(cx);
-        let close = self.close_menu_listener(key, cx);
-
         v_flex()
             .min_w(px(190.))
             .child(
@@ -914,72 +1033,120 @@ impl VoiceBridgeApp {
                         this.open_menu = Some(key);
                         cx.notify();
                     }))
-                    .child(div().text_sm().font_medium().text_color(INK).child(label))
+                    .child(div().text_sm().font_medium().text_color(INK).truncate().child(label))
                     .child(div().text_xs().text_color(INK).child(if open { "▴" } else { "▾" })),
             )
-            .when(open, |this| {
-                this.child(
-                    deferred(
-                        anchored().snap_to_window_with_margin(px(8.)).child(
-                            v_flex()
-                                .occlude()
-                                .mt_1()
-                                .min_w(px(280.))
-                                .p_1()
-                                .gap_0p5()
-                                .bg(WHITE)
-                                .border_2()
-                                .border_color(INK)
-                                .shadow(hard_shadow(4.))
-                                .on_mouse_down_out(close)
-                                .children(items.into_iter().map(|item| {
-                                    let sel = item.selected;
-                                    h_flex()
-                                        .id(SharedString::from(format!("menu-{key}-{}", item.id)))
-                                        .items_center()
-                                        .gap_2()
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .cursor_pointer()
-                                        .bg(if sel { BLUE_TINT } else { WHITE })
-                                        .hover(|s| s.bg(if sel { BLUE_TINT } else { PAPER }))
-                                        .on_click(item.on_pick)
-                                        .child(
-                                            div()
-                                                .w(px(14.))
-                                                .text_sm()
-                                                .font_semibold()
-                                                .text_color(BLUE)
-                                                .child(if sel { "✓" } else { "" }),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_semibold()
-                                                        .text_color(if sel { BLUE } else { INK })
-                                                        .child(item.title),
-                                                )
-                                                .when(!item.hint.is_empty(), |el| {
-                                                    el.child(div().text_xs().text_color(TEXT_MUTED).child(item.hint))
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_family(mono.clone())
-                                                .text_color(TEXT_MUTED)
-                                                .child(item.right),
-                                        )
-                                })),
-                        ),
-                    )
-                    .with_priority(1),
-                )
-            })
+            .when(open, |this| this.child(self.render_menu_panel(key, items, 280., cx)))
+    }
+
+    /// Gear in the title bar: shortcuts to the less common settings.
+    fn render_settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.open_menu == Some("settings");
+        let port = self.state.http_port;
+        let item = |id: &str, title: &str, hint: &str, right: String, on_pick: ClickFn| MenuItem {
+            id: id.to_string(),
+            title: title.to_string(),
+            hint: hint.to_string(),
+            right,
+            selected: false,
+            on_pick,
+        };
+        let items = vec![
+            item(
+                "advanced",
+                "Paramètres avancés",
+                "Moteur de calcul, threads, autres modèles",
+                String::new(),
+                Box::new(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_tab(GuiTab::Modeles, Some(GuiTab::Modeles), cx);
+                })),
+            ),
+            item(
+                "sources",
+                "Sources audio",
+                "Micros, câbles virtuels, son de l'ordinateur",
+                String::new(),
+                Box::new(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.refresh_devices();
+                    this.open_tab(GuiTab::AudioVad, None, cx);
+                })),
+            ),
+            item(
+                "overlay",
+                "Personnaliser l'incrustation",
+                "Style, taille et position des sous-titres OBS",
+                String::new(),
+                Box::new(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_tab(GuiTab::Incrustation, None, cx);
+                })),
+            ),
+            item(
+                "web",
+                "Ouvrir l'interface web",
+                "Régler VoiceBridge depuis le navigateur",
+                format!(":{port}"),
+                Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.open_menu = None;
+                    cx.open_url(&format!("http://127.0.0.1:{port}"));
+                    cx.notify();
+                })),
+            ),
+            item(
+                "models-dir",
+                "Ouvrir le dossier des modèles",
+                "Voir la place utilisée sur le disque",
+                String::new(),
+                Box::new(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_menu = None;
+                    let dir = std::env::current_dir().unwrap_or_default().join("models");
+                    let _ = std::fs::create_dir_all(&dir);
+                    cx.open_with_system(&dir);
+                    cx.notify();
+                })),
+            ),
+            item(
+                "update",
+                "Rechercher une mise à jour",
+                "",
+                format!("v{}", crate::updater::CURRENT_VERSION),
+                Box::new(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_menu = None;
+                    this.check_for_updates(cx);
+                    cx.notify();
+                })),
+            ),
+        ];
+
+        v_flex()
+            .child(
+                div()
+                    .id("btn-settings")
+                    // The title bar is a window drag area: block it so the click reaches us.
+                    .occlude()
+                    .p_1()
+                    .cursor_pointer()
+                    .when(open, |el| el.bg(BLUE_DARK))
+                    .hover(|s| s.bg(BLUE_DARK))
+                    .when(!open, |el| el.tooltip(|window, cx| Tooltip::new("Réglages").build(window, cx)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.open_menu = if this.open_menu == Some("settings") { None } else { Some("settings") };
+                        cx.notify();
+                    }))
+                    .child(Icon::new(IconName::Settings).small().text_color(WHITE)),
+            )
+            .when(open, |el| el.child(self.render_menu_panel("settings", items, 300., cx)))
+    }
+
+    fn open_tab(&mut self, tab: GuiTab, advanced: Option<GuiTab>, cx: &mut Context<Self>) {
+        self.active_tab = tab;
+        self.advanced_tab = advanced;
+        self.open_menu = None;
+        cx.notify();
+    }
+
+    fn refresh_devices(&mut self) {
+        self.available_devices = AudioDeviceManager::list_input_devices().into_iter().map(|d| d.name).collect();
+        self.loopback_devices = AudioDeviceManager::list_loopback_devices().into_iter().map(|d| d.name).collect();
     }
 
     fn render_back_header(&self, title: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1069,19 +1236,7 @@ impl VoiceBridgeApp {
                             .gap_3()
                             .items_center()
                             .child(self.render_update_chip(cx))
-                            .child(
-                                div()
-                                    .id("btn-settings")
-                                    .p_1()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(BLUE_DARK))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.active_tab = GuiTab::Modeles;
-                                        this.advanced_tab = Some(GuiTab::Modeles);
-                                        cx.notify();
-                                    }))
-                                    .child(Icon::new(IconName::Settings).small().text_color(WHITE)),
-                            ),
+                            .child(self.render_settings_button(cx)),
                     ),
             )
     }
@@ -1208,10 +1363,10 @@ impl VoiceBridgeApp {
                             }
                         })
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.active_tab = tab;
-                            this.advanced_tab = None;
-                            this.open_menu = None;
-                            cx.notify();
+                            if tab == GuiTab::AudioVad {
+                                this.refresh_devices();
+                            }
+                            this.open_tab(tab, None, cx);
                         }))
                         .child(label)
                 })),
@@ -1984,18 +2139,20 @@ impl VoiceBridgeApp {
 
         let cur_source = self.configured_source_lang.to_lowercase();
         let cur_target = self.configured_target_lang.to_lowercase();
-        let source_label = SOURCE_LANGUAGES
+        let source_langs = source_languages();
+        let source_label = source_langs
             .iter()
             .find(|(c, _)| *c == cur_source)
             .map(|(_, n)| n.to_string())
             .unwrap_or_else(|| cur_source.to_uppercase());
-        let target_label = TARGET_LANGUAGES
+        let target_label = support::OFFERED_LANGUAGES
             .iter()
             .find(|(c, _)| *c == cur_target)
             .map(|(_, n)| n.to_string())
             .unwrap_or_else(|| cur_target.to_uppercase());
 
-        let source_items: Vec<MenuItem> = SOURCE_LANGUAGES
+        let engine = self.active_engine.clone();
+        let source_items: Vec<MenuItem> = source_langs
             .iter()
             .map(|(code, name)| {
                 let code_s = code.to_string();
@@ -2003,7 +2160,11 @@ impl VoiceBridgeApp {
                 MenuItem {
                     id: code_s.clone(),
                     title: name.to_string(),
-                    hint: String::new(),
+                    hint: if support::understands(&engine, code) {
+                        String::new()
+                    } else {
+                        format!("Non compris en mode {}", self.mode_label())
+                    },
                     right: if *code == "auto" { "AUTO".into() } else { code.to_uppercase() },
                     selected: cur_source == *code,
                     on_pick: Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2013,7 +2174,7 @@ impl VoiceBridgeApp {
                 }
             })
             .collect();
-        let target_items: Vec<MenuItem> = TARGET_LANGUAGES
+        let target_items: Vec<MenuItem> = support::OFFERED_LANGUAGES
             .iter()
             .map(|(code, name)| {
                 let code_s = code.to_string();
@@ -2102,19 +2263,7 @@ impl VoiceBridgeApp {
                         },
                     ))),
             )
-            .when(self.active_engine == ENGINE_HIBIKI, |this| {
-                this.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .bg(WHITE)
-                        .border_1()
-                        .border_color(GREY_DARK)
-                        .text_xs()
-                        .text_color(INK)
-                        .child("Traduction simultanée active : Hibiki traduit directement la voix française en anglais."),
-                )
-            })
+            .child(self.render_language_limits())
             .child(self.render_advanced_row(GuiTab::Langues, "Moteur de traduction", cx))
             .into_any_element()
     }
@@ -2168,36 +2317,6 @@ impl VoiceBridgeApp {
             return self.render_audio_advanced(cx).into_any_element();
         }
 
-        let vol_pct = (self.current_volume * 100.0).clamp(0.0, 100.0);
-        let mono = self.mono(cx);
-        let device_label = if self.selected_device.is_empty() {
-            "Micro par défaut".to_string()
-        } else {
-            self.selected_device.clone()
-        };
-        let device_items: Vec<MenuItem> = self
-            .available_devices
-            .iter()
-            .map(|dev| {
-                let name = dev.clone();
-                MenuItem {
-                    id: dev.clone(),
-                    title: dev.clone(),
-                    hint: String::new(),
-                    right: String::new(),
-                    selected: self.selected_device == *dev,
-                    on_pick: Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.selected_device = name.clone();
-                        this.open_menu = None;
-                        let mut cfg = this.state.config.blocking_write();
-                        cfg.audio.device_name = Some(name.clone());
-                        let _ = cfg.save_default();
-                        cx.notify();
-                    })),
-                }
-            })
-            .collect();
-
         let sensitivity: Vec<(String, &'static str, bool, ClickFn)> = [(0.025f32, "Faible"), (0.015, "Normale"), (0.008, "Élevée")]
             .into_iter()
             .map(|(val, label)| {
@@ -2226,31 +2345,7 @@ impl VoiceBridgeApp {
             .p_6()
             .gap_5()
             .overflow_y_scrollbar()
-            .child(
-                card()
-                    .child(title_with_info(
-                        "Microphone",
-                        "info-mic",
-                        "Le micro utilisé pour vous écouter. La barre doit bouger quand vous parlez.",
-                    ))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_4()
-                            .items_center()
-                            .child(self.render_dropdown("device", device_label, device_items, cx))
-                            .child(div().flex_1().child(block_progress(vol_pct.min(100.0), 30)))
-                            .child(
-                                div()
-                                    .w(px(48.))
-                                    .text_right()
-                                    .text_xs()
-                                    .font_family(mono)
-                                    .text_color(TEXT_MUTED)
-                                    .child(format!("{:.0} %", vol_pct)),
-                            ),
-                    ),
-            )
+            .child(self.render_sources_card(cx))
             .child(
                 card()
                     .child(section_title("Détection de la voix"))
@@ -2410,9 +2505,46 @@ impl VoiceBridgeApp {
     // TAB: INCRUSTATION (OBS STUDIO OVERLAY)
     // ═══════════════════════════════════════════════════════════════
     fn render_incrustation_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let port = self.state.config.blocking_read().server.port;
+        let port = self.state.http_port;
         let obs_url = format!("http://127.0.0.1:{}/obs", port);
         let mono = self.mono(cx);
+        let obs = self.obs_cfg.clone();
+
+        let mode_items = self.obs_choices(
+            "obs-mode",
+            &[("dual", "Les deux"), ("translated", "Traduction"), ("source", "Original")],
+            obs.mode.as_str(),
+            |o, v| o.mode = v.to_string(),
+            cx,
+        );
+        let pos_items = self.obs_choices(
+            "obs-pos",
+            &[("top", "Haut"), ("center", "Centre"), ("bottom", "Bas")],
+            obs.position.as_str(),
+            |o, v| o.position = v.to_string(),
+            cx,
+        );
+        const SIZES: &[(&str, &str)] = &[("28", "Petit"), ("36", "Moyen"), ("48", "Grand"), ("64", "Très grand")];
+        const FADES: &[(&str, &str)] = &[("0", "Jamais"), ("3", "3 s"), ("6", "6 s"), ("12", "12 s")];
+        let size_items = self.obs_choices(
+            "obs-size",
+            SIZES,
+            nearest_choice(SIZES, obs.font_size),
+            |o, v| o.font_size = v.parse().unwrap_or(36),
+            cx,
+        );
+        let fade_items = self.obs_choices(
+            "obs-fade",
+            FADES,
+            nearest_choice(FADES, obs.fade_timeout_secs),
+            |o, v| o.fade_timeout_secs = v.parse().unwrap_or(0),
+            cx,
+        );
+        let themes: [(&'static str, &'static str, &'static str); 3] = [
+            ("band", "Bandeau", "Fond sombre, lisible partout"),
+            ("outline", "Contour", "Texte seul, bord noir"),
+            ("paper", "Papier", "Carte blanche, ombre franche"),
+        ];
 
         v_flex()
             .size_full()
@@ -2420,57 +2552,520 @@ impl VoiceBridgeApp {
             .gap_5()
             .overflow_y_scrollbar()
             .child(
-                v_flex()
-                    .p_6()
-                    .bg(GREY)
-                    .border_2()
-                    .border_color(INK)
-                    .shadow(hard_shadow(4.))
-                    .gap_4()
-                    .items_center()
-                    .child(div().text_xs().font_bold().text_color(INK).child("APERÇU DU SOUS-TITRE DANS OBS"))
-                    .child(
-                        v_flex()
-                            .w(px(640.))
-                            .p_4()
-                            .bg(WHITE)
-                            .border_2()
-                            .border_color(INK)
-                            .gap_2()
-                            .items_center()
-                            .child(div().text_xl().font_bold().text_color(INK).child(self.latest_source_text.clone()))
-                            .child(div().text_lg().font_medium().text_color(BLUE).child(self.latest_trans_text.clone())),
-                    ),
-            )
-            .child(
                 h_flex()
-                    .gap_4()
+                    .w_full()
+                    .gap_5()
+                    .items_start()
                     .child(
-                        btn("btn-copy-obs-incrust", "Copier le lien OBS", Btn::Primary)
-                            .child(Icon::new(IconName::Copy).small().text_color(WHITE))
-                            .flex_row_reverse()
-                            .on_click(cx.listener(Self::copy_obs_url)),
+                        card()
+                            .w_auto()
+                            .flex_none()
+                            .gap_3()
+                            .child(title_with_info(
+                                "Aperçu",
+                                "info-preview",
+                                "Rendu des sous-titres dans une scène OBS en 1920 × 1080. Les réglages s'appliquent à OBS en 2 secondes, sans recharger la source.",
+                            ))
+                            .child(self.render_obs_preview(&obs))
+                            .child(div().text_xs().text_color(TEXT_MUTED).child(if obs.fade_timeout_secs == 0 {
+                                "Le sous-titre reste affiché.".to_string()
+                            } else {
+                                format!("Le sous-titre disparaît {} s après la dernière phrase.", obs.fade_timeout_secs)
+                            })),
                     )
                     .child(
-                        btn("btn-send-test-sub", "Envoyer un test", Btn::Neutral)
-                            .child(Icon::new(IconName::Play).small().text_color(INK))
-                            .flex_row_reverse()
-                            .on_click(cx.listener(Self::send_test_subtitle)),
+                        card()
+                            .flex_1()
+                            .gap_3()
+                            .child(section_title("Ajouter dans OBS"))
+                            .child(div().text_sm().text_color(INK).child("1. Ajoutez une source « Navigateur »."))
+                            .child(div().text_sm().text_color(INK).child("2. Collez le lien :"))
+                            .child(div().text_sm().font_family(mono).text_color(BLUE).child(obs_url))
+                            .child(div().text_sm().text_color(INK).child("3. Taille 1920 × 1080. Le fond est transparent."))
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .pt_2()
+                                    .child(
+                                        btn("btn-copy-obs-incrust", "Copier le lien", Btn::Primary)
+                                            .child(Icon::new(IconName::Copy).small().text_color(WHITE))
+                                            .flex_row_reverse()
+                                            .on_click(cx.listener(Self::copy_obs_url)),
+                                    )
+                                    .child(
+                                        btn("btn-send-test-sub", "Envoyer un test", Btn::Neutral)
+                                            .child(Icon::new(IconName::Play).small().text_color(INK))
+                                            .flex_row_reverse()
+                                            .on_click(cx.listener(Self::send_test_subtitle)),
+                                    ),
+                            ),
                     ),
             )
             .child(
                 card()
-                    .gap_2()
-                    .child(section_title("Ajouter dans OBS Studio"))
-                    .child(div().text_sm().text_color(INK).child("1. Ajoutez une source « Navigateur »."))
-                    .child(
+                    .gap_4()
+                    .child(section_title("Personnaliser"))
+                    .child(obs_row("Texte affiché", segmented(mode_items)))
+                    .child(obs_row("Position", segmented(pos_items)))
+                    .child(obs_row("Taille du texte", segmented(size_items)))
+                    .child(obs_row(
+                        "Style",
+                        h_flex().w_full().items_stretch().gap_3().children(themes.into_iter().map(|(val, title, hint)| {
+                            option_card(SharedString::from(format!("obs-theme-{val}")), title, hint, obs.theme == val).on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| this.set_obs(|o| o.theme = val.to_string(), cx)),
+                            )
+                        })),
+                    ))
+                    .child(obs_row("Couleur du texte", self.obs_swatches("obs-text", TEXT_SWATCHES, &obs.text_color, false, cx)))
+                    .child(obs_row("Couleur des noms", self.obs_swatches("obs-accent", ACCENT_SWATCHES, &obs.highlight_color, true, cx)))
+                    .child(obs_row("Disparition", segmented(fade_items)))
+                    .child(obs_row(
+                        "Nom de la personne",
                         h_flex()
-                            .gap_1()
-                            .child(div().text_sm().text_color(INK).child("2. Collez le lien :"))
-                            .child(div().text_sm().font_family(mono).text_color(BLUE).child(obs_url)),
-                    )
-                    .child(div().text_sm().text_color(INK).child("3. Taille 1920 × 1080. Le fond est transparent.")),
+                            .gap_3()
+                            .items_center()
+                            .child(toggle("toggle-obs-speaker", obs.show_speaker).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| this.set_obs(|o| o.show_speaker = !o.show_speaker, cx),
+                            )))
+                            .child(div().text_xs().text_color(TEXT_MUTED).child("Affiché quand plusieurs sources audio ont un nom.")),
+                    )),
             )
+    }
+
+    fn set_obs(&mut self, f: impl FnOnce(&mut ObsConfig), cx: &mut Context<Self>) {
+        self.state.update_obs_blocking(f);
+        self.obs_cfg = self.state.config.blocking_read().obs.clone();
+        cx.notify();
+    }
+
+    /// Segmented choices bound to one OBS setting.
+    fn obs_choices(
+        &self,
+        key: &'static str,
+        options: &[(&'static str, &'static str)],
+        current: &str,
+        apply: fn(&mut ObsConfig, &str),
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, &'static str, bool, ClickFn)> {
+        options
+            .iter()
+            .map(|&(val, label)| {
+                (
+                    format!("{key}-{val}"),
+                    label,
+                    current == val,
+                    Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_obs(|o| apply(o, val), cx))) as ClickFn,
+                )
+            })
+            .collect()
+    }
+
+    fn obs_swatches(
+        &self,
+        key: &'static str,
+        colors: &'static [(&'static str, &'static str)],
+        current: &str,
+        accent: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex().gap_2().items_center().children(colors.iter().map(|&(hex, name)| {
+            let selected = current.eq_ignore_ascii_case(hex);
+            div()
+                .id(SharedString::from(format!("{key}-{hex}")))
+                .p(px(2.))
+                .border_2()
+                .border_color(if selected { BLUE } else { TRANSPARENT })
+                .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.set_obs(
+                        |o| {
+                            if accent {
+                                o.highlight_color = hex.to_string();
+                            } else {
+                                o.text_color = hex.to_string();
+                            }
+                        },
+                        cx,
+                    )
+                }))
+                .child(div().size(px(26.)).bg(hex_rgba(hex)).border_2().border_color(INK))
+        }))
+    }
+
+    /// 1920 × 1080 scene scaled down, with the subtitle drawn as OBS will show it.
+    fn render_obs_preview(&self, obs: &ObsConfig) -> impl IntoElement {
+        let scale = PREVIEW_W / 1920.0;
+        let fs = (obs.font_size as f32 * scale).max(6.0);
+        let placeholder = self.latest_source_text.is_empty() || self.latest_source_text.starts_with("En attente");
+        let original = if placeholder {
+            "Bonjour à tous, bienvenue dans le direct !".to_string()
+        } else {
+            self.latest_source_text.clone()
+        };
+        let translated = if placeholder || self.latest_trans_text.is_empty() {
+            "Hello everyone, welcome to the stream!".to_string()
+        } else {
+            self.latest_trans_text.clone()
+        };
+        let (main_line, small_line) = match obs.mode.as_str() {
+            "source" => (original, None),
+            "translated" => (translated, None),
+            _ => (translated, Some(original)),
+        };
+        let speaker = self
+            .audio_cfg
+            .speaker_label(MAIN_SOURCE_ID)
+            .unwrap_or_else(|| "Interlocuteur 1".to_string());
+        let theme = obs.theme.clone();
+        let mut text_color = hex_rgba(&obs.text_color);
+        if theme == "paper" && obs.text_color.eq_ignore_ascii_case("#ffffff") {
+            text_color = INK;
+        }
+        let accent = hex_rgba(&obs.highlight_color);
+
+        let subtitle = v_flex()
+            .items_center()
+            .max_w(relative(0.9))
+            .px(px(fs * 0.9))
+            .py(px(fs * 0.45))
+            .map(|el| match theme.as_str() {
+                "outline" => el,
+                "paper" => el.bg(WHITE).border_1().border_color(INK).shadow(hard_shadow(2.)),
+                _ => el.bg(Rgba { r: 0.04, g: 0.04, b: 0.04, a: 0.78 }),
+            })
+            .when(obs.show_speaker, |el| {
+                el.child(
+                    div()
+                        .mb(px(fs * 0.35))
+                        .px(px(fs * 0.3))
+                        .py(px(fs * 0.06))
+                        .bg(accent)
+                        .text_size(px(fs * 0.5))
+                        .font_bold()
+                        .text_color(WHITE)
+                        .child(speaker.to_uppercase()),
+                )
+            })
+            .when_some(small_line, |el, line| {
+                el.child(
+                    div()
+                        .text_center()
+                        .text_size(px(fs * 0.62))
+                        .font_semibold()
+                        .text_color(Rgba { a: 0.78, ..text_color })
+                        .child(line),
+                )
+            })
+            .child(div().text_center().text_size(px(fs)).font_bold().text_color(text_color).child(main_line));
+
+        div()
+            .relative()
+            .flex_none()
+            .w(px(PREVIEW_W))
+            .h(px(PREVIEW_W * 9.0 / 16.0))
+            .overflow_hidden()
+            .bg(rgba_hex(0x3a4150))
+            .border_2()
+            .border_color(INK)
+            // A pretend scene: a game window and a webcam.
+            .child(div().absolute().left(px(28.)).top(px(24.)).w(px(410.)).h(px(230.)).bg(rgba_hex(0x5b6b8c)))
+            .child(div().absolute().right(px(24.)).top(px(24.)).w(px(150.)).h(px(100.)).bg(rgba_hex(0x8a6f5c)))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .px(px(PREVIEW_W * 0.05))
+                    .map(|el| match obs.position.as_str() {
+                        "top" => el.justify_start().pt(px(PREVIEW_W * 9.0 / 16.0 * 0.06)),
+                        "center" => el.justify_center(),
+                        _ => el.justify_end().pb(px(PREVIEW_W * 9.0 / 16.0 * 0.06)),
+                    })
+                    .child(subtitle),
+            )
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    // AUDIO SOURCES
+    // ═══════════════════════════════════════════════════════════════
+
+    /// One text field per source for the speaker name. Created here because a text
+    /// field needs the window.
+    fn ensure_name_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut wanted: Vec<(String, String)> = vec![(MAIN_SOURCE_ID.to_string(), self.audio_cfg.speaker_label.clone())];
+        wanted.extend(self.audio_cfg.extra_sources.iter().map(|s| (s.id.clone(), s.label.clone())));
+        self.name_inputs.retain(|id, _| wanted.iter().any(|(w, _)| w == id));
+        for (id, label) in wanted {
+            if self.name_inputs.contains_key(&id) {
+                continue;
+            }
+            let placeholder = if id == MAIN_SOURCE_ID { "Votre nom (facultatif)" } else { "Nom de la personne" };
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(label));
+            let source_id = id.clone();
+            let sub = cx.subscribe_in(&input, window, move |this: &mut Self, input, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let value = input.read(cx).value().to_string();
+                    let sid = source_id.clone();
+                    this.state.update_audio_blocking(|audio| set_source_label(audio, &sid, value));
+                    this.audio_cfg = this.state.config.blocking_read().audio.clone();
+                    cx.notify();
+                }
+            });
+            self._subscriptions.push(sub);
+            self.name_inputs.insert(id, input);
+        }
+    }
+
+    fn update_audio(&mut self, f: impl FnOnce(&mut AudioConfig), cx: &mut Context<Self>) {
+        self.state.update_audio_blocking(f);
+        self.audio_cfg = self.state.config.blocking_read().audio.clone();
+        self.open_menu = None;
+        cx.notify();
+    }
+
+    fn render_sources_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let main_status = self.source_status.get(MAIN_SOURCE_ID).cloned().unwrap_or_default();
+        let used = used_devices(&self.audio_cfg);
+
+        // Main microphone picker.
+        let mut device_items = vec![MenuItem {
+            id: "__default".into(),
+            title: "Micro par défaut du système".into(),
+            hint: String::new(),
+            right: String::new(),
+            selected: self.audio_cfg.device_name.is_none(),
+            on_pick: Box::new(cx.listener(|this, _: &ClickEvent, _, cx| this.update_audio(|a| a.device_name = None, cx))),
+        }];
+        for dev in self.available_devices.iter() {
+            let taken = used.iter().any(|(d, lb)| d == dev && !lb) && self.audio_cfg.device_name.as_deref() != Some(dev);
+            if taken {
+                continue;
+            }
+            let name = dev.clone();
+            device_items.push(MenuItem {
+                id: dev.clone(),
+                title: dev.clone(),
+                hint: String::new(),
+                right: String::new(),
+                selected: self.audio_cfg.device_name.as_deref() == Some(dev),
+                on_pick: Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let n = name.clone();
+                    this.update_audio(|a| a.device_name = Some(n), cx)
+                })),
+            });
+        }
+        let device_label = match &self.audio_cfg.device_name {
+            Some(d) => d.clone(),
+            None if !main_status.device.is_empty() => format!("Par défaut · {}", main_status.device),
+            None => "Micro par défaut".to_string(),
+        };
+        let main_picker = self.render_dropdown("device", device_label, device_items, cx).into_any_element();
+
+        // Sources that can be added.
+        let mut add_items: Vec<MenuItem> = Vec::new();
+        for dev in self.available_devices.iter().filter(|d| !used.iter().any(|(u, lb)| u == *d && !lb)) {
+            let name = dev.clone();
+            add_items.push(MenuItem {
+                id: format!("in-{dev}"),
+                title: dev.clone(),
+                hint: "Micro ou câble virtuel".into(),
+                right: String::new(),
+                selected: false,
+                on_pick: Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| this.add_audio_source(name.clone(), false, cx))),
+            });
+        }
+        for dev in self.loopback_devices.iter().filter(|d| !used.iter().any(|(u, lb)| u == *d && *lb)) {
+            let name = dev.clone();
+            add_items.push(MenuItem {
+                id: format!("out-{dev}"),
+                title: dev.clone(),
+                hint: "Son joué par l'ordinateur (appel, jeu, vidéo)".into(),
+                right: String::new(),
+                selected: false,
+                on_pick: Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| this.add_audio_source(name.clone(), true, cx))),
+            });
+        }
+        let add_open = self.open_menu == Some("add-source");
+        let streaming = self.active_engine == ENGINE_KYUTAI || self.active_engine == ENGINE_HIBIKI;
+        let has_extras = self.audio_cfg.extra_sources.iter().any(|s| s.enabled);
+        let tip = if AudioDeviceManager::loopback_supported() {
+            "Ajoutez un micro par personne pour afficher qui parle. Vous pouvez aussi ajouter un câble virtuel (VB-Cable, VoiceMeeter) ou le son de l'ordinateur, par exemple un appel Discord."
+        } else {
+            "Ajoutez un micro par personne pour afficher qui parle. Pour le son d'une application (appel, jeu), installez un câble virtuel comme BlackHole (macOS) ou utilisez un « Monitor » PulseAudio / PipeWire (Linux) : il apparaît ici comme un micro."
+        };
+
+        let extras: Vec<AnyElement> = self
+            .audio_cfg
+            .extra_sources
+            .iter()
+            .map(|src| {
+                let status = self.source_status.get(&src.id).cloned().unwrap_or_default();
+                let id_toggle = src.id.clone();
+                let id_remove = src.id.clone();
+                let kind = if src.loopback { "Son de l'ordinateur" } else { "Micro" };
+                let controls = h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        toggle_sm(SharedString::from(format!("src-on-{}", src.id)), src.enabled).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                let id = id_toggle.clone();
+                                this.update_audio(
+                                    |a| {
+                                        if let Some(s) = a.extra_sources.iter_mut().find(|s| s.id == id) {
+                                            s.enabled = !s.enabled;
+                                        }
+                                    },
+                                    cx,
+                                )
+                            },
+                        )),
+                    )
+                    .child(
+                        btn_sm(SharedString::from(format!("src-del-{}", src.id)), "Retirer", Btn::Neutral).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                let id = id_remove.clone();
+                                this.update_audio(|a| a.extra_sources.retain(|s| s.id != id), cx)
+                            },
+                        )),
+                    )
+                    .into_any_element();
+                let device = div().text_sm().text_color(TEXT_MUTED).truncate().child(src.device_name.clone()).into_any_element();
+                self.render_source_row(&src.id, kind, device, &status, src.enabled, Some(controls))
+            })
+            .collect();
+
+        card()
+            .gap_3()
+            .child(title_with_info("Sources audio", "info-sources", tip))
+            .child(self.render_source_row(MAIN_SOURCE_ID, "Micro principal", main_picker, &main_status, true, None))
+            .children(extras)
+            .child(
+                v_flex()
+                    .child(
+                        btn("btn-add-source", "+ Ajouter une source", Btn::Ghost).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.refresh_devices();
+                                this.open_menu = Some("add-source");
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .when(add_open, |el| el.child(self.render_menu_panel("add-source", add_items, 340., cx))),
+            )
+            .when(streaming && has_extras, |el| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .bg(PAPER)
+                        .border_1()
+                        .border_color(GREY_DARK)
+                        .text_xs()
+                        .text_color(INK)
+                        .child("En mode Temps réel ou Traduction simultanée, seul le micro principal est écouté. Choisissez Haute précision pour écouter toutes les sources."),
+                )
+            })
+    }
+
+    fn render_source_row(
+        &self,
+        id: &str,
+        kind: &'static str,
+        device: AnyElement,
+        status: &SourceStatus,
+        enabled: bool,
+        controls: Option<AnyElement>,
+    ) -> AnyElement {
+        let ok = status.error.is_none();
+        let pct = level_pct(status.level);
+        let name_input = self.name_inputs.get(id).cloned();
+        v_flex()
+            .w_full()
+            .gap_1p5()
+            .px_3()
+            .py_2p5()
+            .bg(PAPER)
+            .border_2()
+            .border_color(if ok { GREY } else { RED })
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_center()
+                    .child(div().flex_none().size(px(8.)).bg(if !enabled {
+                        GREY_DARK
+                    } else if !ok {
+                        RED
+                    } else if pct > 8.0 {
+                        BLUE
+                    } else {
+                        INK
+                    }))
+                    .child(
+                        v_flex()
+                            .w(px(250.))
+                            .flex_none()
+                            .gap_1()
+                            .child(div().text_xs().font_semibold().text_color(TEXT_MUTED).child(kind))
+                            .child(device),
+                    )
+                    .child(
+                        div()
+                            .w(px(190.))
+                            .flex_none()
+                            .bg(WHITE)
+                            .border_2()
+                            .border_color(INK)
+                            .when_some(name_input, |el, input| el.child(Input::new(&input).appearance(false).small())),
+                    )
+                    .child(div().flex_1().min_w(px(80.)).child(block_progress(if enabled { pct } else { 0.0 }, 14)))
+                    .when_some(controls, |el, c| el.child(c)),
+            )
+            .when_some(status.error.clone(), |el, err| {
+                el.child(div().text_xs().text_color(RED).child(format!("Indisponible : {err}")))
+            })
+            .into_any_element()
+    }
+
+    fn add_audio_source(&mut self, device: String, loopback: bool, cx: &mut Context<Self>) {
+        let id = format!("src-{}", chrono::Local::now().timestamp_millis());
+        self.update_audio(
+            |a| {
+                a.extra_sources.push(AudioSourceConfig { id, device_name: device, loopback, label: String::new(), enabled: true })
+            },
+            cx,
+        );
+    }
+
+    /// What the current mode can do with the chosen languages.
+    fn render_language_limits(&self) -> impl IntoElement {
+        let warnings = support::warnings(
+            &self.active_engine,
+            &self.configured_source_lang,
+            &self.configured_target_lang,
+            &self.translation_engine,
+        );
+        card()
+            .gap_2()
+            .child(title_with_info(
+                "Mode actuel",
+                "info-limits",
+                "Temps réel : français et anglais. Haute précision : 99 langues. Traduction simultanée : français vers anglais. La traduction de texte (MADLAD) couvre toutes les langues de la liste.",
+            ))
+            .child(div().text_sm().text_color(INK).child(support::mode_summary(&self.active_engine)))
+            .children(warnings.into_iter().map(|w| {
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(div().flex_none().mt(px(6.)).size(px(6.)).bg(RED))
+                    .child(div().text_sm().text_color(INK).child(w))
+            }))
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -2541,34 +3136,161 @@ const HIBIKI_CHOICES: &[(&str, &str, &str)] = &[
     (crate::stt::models::HIBIKI_2B_MODEL_ID, "Grand", "Plus précis, plus lourd"),
 ];
 
-const SOURCE_LANGUAGES: &[(&str, &str)] = &[
-    ("auto", "Détection automatique"),
-    ("fr", "Français"),
-    ("en", "Anglais"),
-    ("es", "Espagnol"),
-    ("de", "Allemand"),
-    ("it", "Italien"),
-    ("ja", "Japonais"),
-    ("zh", "Chinois"),
-    ("pt", "Portugais"),
-    ("ru", "Russe"),
-    ("ar", "Arabe"),
-    ("ko", "Coréen"),
+/// Spoken languages offered: automatic detection, then the translation targets.
+fn source_languages() -> Vec<(&'static str, &'static str)> {
+    let mut list = vec![("auto", "Détection automatique")];
+    list.extend_from_slice(support::OFFERED_LANGUAGES);
+    list
+}
+
+/// Width of the OBS preview (the scene is 1920 x 1080).
+const PREVIEW_W: f32 = 560.0;
+
+const TEXT_SWATCHES: &[(&str, &str)] = &[
+    ("#ffffff", "Blanc"),
+    ("#ffd400", "Jaune"),
+    ("#7fd3ff", "Bleu clair"),
+    ("#1a1a1a", "Noir"),
 ];
 
-const TARGET_LANGUAGES: &[(&str, &str)] = &[
-    ("en", "Anglais"),
-    ("fr", "Français"),
-    ("es", "Espagnol"),
-    ("de", "Allemand"),
-    ("it", "Italien"),
-    ("ja", "Japonais"),
-    ("zh", "Chinois"),
-    ("pt", "Portugais"),
-    ("ru", "Russe"),
-    ("ar", "Arabe"),
-    ("ko", "Coréen"),
+const ACCENT_SWATCHES: &[(&str, &str)] = &[
+    ("#2647d9", "Bleu"),
+    ("#38bdf8", "Ciel"),
+    ("#e5432f", "Rouge"),
+    ("#0e8a5f", "Vert"),
+    ("#7a3fd1", "Violet"),
 ];
+
+/// Option to highlight for a numeric setting: the exact one, else the closest
+/// (ties go to the larger). "0" only matches 0, since it means "never".
+fn nearest_choice(options: &[(&'static str, &'static str)], value: u32) -> &'static str {
+    let mut best: Option<(u32, &'static str)> = None;
+    for &(val, _) in options {
+        let Ok(v) = val.parse::<u32>() else { continue };
+        if v == value {
+            return val;
+        }
+        if v == 0 || value == 0 {
+            continue;
+        }
+        let diff = v.abs_diff(value);
+        if best.is_none_or(|(d, _)| diff <= d) {
+            best = Some((diff, val));
+        }
+    }
+    best.map(|(_, val)| val).unwrap_or("")
+}
+
+/// "#rrggbb" to a colour (white when the text is not a colour).
+fn hex_rgba(hex: &str) -> Rgba {
+    let digits = hex.trim().trim_start_matches('#');
+    match u32::from_str_radix(digits, 16) {
+        Ok(v) if digits.len() == 6 => rgba_hex(v),
+        _ => WHITE,
+    }
+}
+
+/// Meter position (0-100) for an RMS level: speech sits around 0.01-0.2, so a
+/// square root keeps quiet voices visible.
+fn level_pct(rms: f32) -> f32 {
+    (rms.max(0.0).sqrt() * 160.0).min(100.0)
+}
+
+/// Devices already used, as (name, loopback).
+fn used_devices(audio: &AudioConfig) -> Vec<(String, bool)> {
+    let mut used: Vec<(String, bool)> = audio.extra_sources.iter().map(|s| (s.device_name.clone(), s.loopback)).collect();
+    if let Some(main) = &audio.device_name {
+        used.push((main.clone(), false));
+    }
+    used
+}
+
+fn set_source_label(audio: &mut AudioConfig, source_id: &str, label: String) {
+    if source_id == MAIN_SOURCE_ID {
+        audio.speaker_label = label;
+    } else if let Some(s) = audio.extra_sources.iter_mut().find(|s| s.id == source_id) {
+        s.label = label;
+    }
+}
+
+struct SrtEntry {
+    /// Local time "HH:MM:SS" when the sentence was published.
+    clock: String,
+    original: String,
+    translated: String,
+}
+
+fn clock_seconds(clock: &str) -> Option<u32> {
+    let mut parts = clock.split(':').map(|p| p.trim().parse::<u32>().ok());
+    let (h, m, s) = (parts.next()??, parts.next()??, parts.next()??);
+    Some(h * 3600 + m * 60 + s)
+}
+
+fn srt_time(ms: u64) -> String {
+    format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, (ms / 60_000) % 60, (ms / 1000) % 60, ms % 1000)
+}
+
+/// SubRip file from the history. Times start at 0 with the first sentence; each
+/// subtitle stays until the next one (at most 6 s, at least 1.5 s).
+fn build_srt(entries: &[SrtEntry]) -> String {
+    let first = entries.first().and_then(|e| clock_seconds(&e.clock)).unwrap_or(0);
+    let start_ms = |e: &SrtEntry, fallback: u64| -> u64 {
+        match clock_seconds(&e.clock) {
+            // Past midnight the clock wraps around.
+            Some(s) => (if s >= first { s - first } else { s + 86_400 - first }) as u64 * 1000,
+            None => fallback,
+        }
+    };
+    let mut out = String::new();
+    let mut prev_start = 0u64;
+    for (i, e) in entries.iter().enumerate() {
+        let start = start_ms(e, prev_start).max(prev_start);
+        let next = entries.get(i + 1).map(|n| start_ms(n, start + 3000)).unwrap_or(start + 4000);
+        let end = next.clamp(start + 1500, start + 6000);
+        prev_start = start;
+        out.push_str(&format!("{}\n{} --> {}\n", i + 1, srt_time(start), srt_time(end)));
+        let original = e.original.trim();
+        let translated = e.translated.trim();
+        if !original.is_empty() {
+            out.push_str(original);
+            out.push('\n');
+        }
+        if !translated.is_empty() && translated != original {
+            out.push_str(translated);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Documents folder (or home, or the app folder) for exported files.
+fn export_dir() -> PathBuf {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    match home {
+        Some(h) if h.join("Documents").is_dir() => h.join("Documents"),
+        Some(h) if h.is_dir() => h,
+        _ => std::env::current_dir().unwrap_or_default(),
+    }
+}
+
+/// Whether the source list, an error or a level changed enough to redraw.
+fn sources_differ(a: &HashMap<String, SourceStatus>, b: &HashMap<String, SourceStatus>) -> bool {
+    a.len() != b.len()
+        || b.iter().any(|(id, new)| match a.get(id) {
+            None => true,
+            Some(old) => old.error != new.error || old.device != new.device || (old.level - new.level).abs() > 0.002,
+        })
+}
+
+fn obs_row(label: &'static str, control: impl IntoElement) -> Div {
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_4()
+        .child(div().w(px(170.)).flex_none().text_sm().font_semibold().text_color(INK).child(label))
+        .child(div().flex_1().child(control))
+}
 
 fn format_size(mb: u32) -> String {
     if mb >= 1000 {
@@ -2759,6 +3481,23 @@ fn toggle(id: &'static str, on: bool) -> Stateful<Div> {
         .child(div().size(px(14.)).bg(WHITE).border_1().border_color(INK))
 }
 
+fn toggle_sm(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .w(px(36.))
+        .h(px(20.))
+        .p(px(2.))
+        .flex()
+        .items_center()
+        .when(on, |d| d.justify_end())
+        .bg(if on { BLUE } else { GREY })
+        .border_2()
+        .border_color(INK)
+        .cursor_pointer()
+        .child(div().size(px(10.)).bg(WHITE).border_1().border_color(INK))
+}
+
 /// Windows 95 style progress bar made of blocks.
 fn block_progress(pct: f32, blocks: usize) -> impl IntoElement {
     let filled = ((pct.clamp(0.0, 100.0) / 100.0) * blocks as f32).round() as usize;
@@ -2779,7 +3518,8 @@ impl Focusable for VoiceBridgeApp {
 }
 
 impl Render for VoiceBridgeApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_name_inputs(window, cx);
         v_flex()
             .size_full()
             .bg(PAPER)
@@ -3021,4 +3761,118 @@ pub fn run_gui(
     });
 
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_colours_parse_and_fall_back_to_white() {
+        let c = hex_rgba("#2647d9");
+        assert!((c.r - 0x26 as f32 / 255.0).abs() < 1e-6);
+        assert!((c.b - 0xd9 as f32 / 255.0).abs() < 1e-6);
+        assert_eq!(hex_rgba("pas une couleur"), WHITE);
+        assert_eq!(hex_rgba("#fff"), WHITE);
+    }
+
+    #[test]
+    fn level_meter_is_readable_for_quiet_voices() {
+        assert_eq!(level_pct(0.0), 0.0);
+        assert_eq!(level_pct(-1.0), 0.0);
+        assert!(level_pct(0.02) > 20.0, "a quiet voice must move the meter");
+        assert_eq!(level_pct(1.0), 100.0);
+    }
+
+    #[test]
+    fn srt_export_is_valid_subrip() {
+        let entries = vec![
+            SrtEntry { clock: "23:59:58".into(), original: "Bonjour".into(), translated: "Hello".into() },
+            SrtEntry { clock: "00:00:01".into(), original: "Ça va ?".into(), translated: "Ça va ?".into() },
+            SrtEntry { clock: "00:00:30".into(), original: "Fin".into(), translated: "End".into() },
+        ];
+        let srt = build_srt(&entries);
+        let blocks: Vec<&str> = srt.trim_end().split("\n\n").collect();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0], "1\n00:00:00,000 --> 00:00:03,000\nBonjour\nHello");
+        // Past midnight, same text in both lines is written once.
+        assert_eq!(blocks[1], "2\n00:00:03,000 --> 00:00:09,000\nÇa va ?");
+        assert!(blocks[2].starts_with("3\n00:00:32,000 --> 00:00:36,000"));
+        assert_eq!(srt_time(3_723_004), "01:02:03,004");
+        assert_eq!(clock_seconds("01:02:03"), Some(3723));
+        assert_eq!(clock_seconds("n/a"), None);
+    }
+
+    #[test]
+    fn devices_in_use_and_labels() {
+        let mut audio = AudioConfig {
+            device_name: Some("Mic".into()),
+            extra_sources: vec![AudioSourceConfig {
+                id: "a".into(),
+                device_name: "Haut-parleurs".into(),
+                loopback: true,
+                label: String::new(),
+                enabled: true,
+            }],
+            ..AudioConfig::default()
+        };
+        let used = used_devices(&audio);
+        assert!(used.contains(&("Mic".to_string(), false)));
+        assert!(used.contains(&("Haut-parleurs".to_string(), true)));
+        set_source_label(&mut audio, MAIN_SOURCE_ID, "Alex".into());
+        set_source_label(&mut audio, "a", "Discord".into());
+        set_source_label(&mut audio, "inconnu", "x".into());
+        assert_eq!(audio.speaker_label, "Alex");
+        assert_eq!(audio.extra_sources[0].label, "Discord");
+    }
+
+    #[test]
+    fn source_changes_trigger_a_redraw_only_when_visible() {
+        let st = |level: f32, error: Option<&str>| SourceStatus {
+            device: "Mic".into(),
+            error: error.map(str::to_string),
+            level,
+        };
+        let a: HashMap<String, SourceStatus> = [("main".to_string(), st(0.1, None))].into();
+        let tiny: HashMap<String, SourceStatus> = [("main".to_string(), st(0.1005, None))].into();
+        let louder: HashMap<String, SourceStatus> = [("main".to_string(), st(0.2, None))].into();
+        let broken: HashMap<String, SourceStatus> = [("main".to_string(), st(0.1, Some("débranché")))].into();
+        assert!(!sources_differ(&a, &tiny));
+        assert!(sources_differ(&a, &louder));
+        assert!(sources_differ(&a, &broken));
+        assert!(sources_differ(&a, &HashMap::new()));
+    }
+
+    #[test]
+    fn closest_overlay_choice_is_highlighted() {
+        const SIZES: &[(&str, &str)] = &[("28", ""), ("36", ""), ("48", ""), ("64", "")];
+        const FADES: &[(&str, &str)] = &[("0", ""), ("3", ""), ("6", ""), ("12", "")];
+        assert_eq!(nearest_choice(SIZES, 36), "36");
+        assert_eq!(nearest_choice(SIZES, 32), "36", "older default size");
+        assert_eq!(nearest_choice(SIZES, 90), "64");
+        assert_eq!(nearest_choice(FADES, 0), "0");
+        assert_eq!(nearest_choice(FADES, 1), "3", "a short fade is not 'never'");
+        assert_eq!(nearest_choice(FADES, 120), "12");
+        assert_eq!(nearest_choice(FADES, ObsConfig::default().fade_timeout_secs), "6");
+        assert_eq!(nearest_choice(SIZES, ObsConfig::default().font_size), "36");
+    }
+
+    #[test]
+    fn sizes_and_language_lists() {
+        assert_eq!(format_size(547), "547 Mo");
+        assert_eq!(format_size(1600), "1,6 Go");
+        assert_eq!(format_size(0), "");
+        let langs = source_languages();
+        assert_eq!(langs[0].0, "auto");
+        assert_eq!(langs.len(), support::OFFERED_LANGUAGES.len() + 1);
+    }
+
+    #[test]
+    fn model_choices_exist_in_the_catalog() {
+        let catalog = get_available_models();
+        for (id, _, _) in WHISPER_CHOICES.iter().chain(HIBIKI_CHOICES.iter()) {
+            assert!(catalog.iter().any(|m| m.id == *id), "{id} missing from the catalog");
+        }
+    }
 }

@@ -309,8 +309,10 @@ impl AppState {
             .set_languages(cfg.translation.source_lang.clone(), cfg.translation.target_lang.clone());
         self.whisper_engine.lock().await.set_language(&cfg.stt.language);
         self.persist_config().await;
-        if cfg.stt.engine_type == ENGINE_HIBIKI && (cfg.translation.target_lang != "en" || cfg.stt.language != "fr") {
-            self.set_engine_message("Hibiki ne traduit que du français vers l'anglais : la langue choisie est ignorée tant qu'Hibiki est actif.");
+        if cfg.stt.engine_type == ENGINE_HIBIKI
+            && let Some(msg) = crate::translate::support::hibiki_note(&cfg.stt.language, &cfg.translation.target_lang)
+        {
+            self.set_engine_message(msg);
         }
     }
 
@@ -354,6 +356,12 @@ impl AppState {
 
     /// Apply GPU / CPU settings: reloads Whisper and restarts the streaming engine if any.
     pub async fn apply_hardware(&self, use_gpu: bool, gpu_backend: String, gpu_device: i32, flash_attn: bool, n_threads: usize) {
+        let previous = {
+            let cfg = self.config.read().await;
+            (cfg.stt.use_gpu, cfg.stt.gpu_backend.clone(), cfg.stt.gpu_device, cfg.stt.flash_attn)
+        };
+        let whisper_changed = previous != (use_gpu, gpu_backend.clone(), gpu_device, flash_attn);
+        let candle_changed = previous.0 != use_gpu || previous.2 != gpu_device;
         {
             let mut cfg = self.config.write().await;
             cfg.stt.use_gpu = use_gpu;
@@ -364,6 +372,11 @@ impl AppState {
         }
         self.persist_config().await;
         self.sync_translation_service().await;
+        if !whisper_changed {
+            // Only the CPU thread count changed: no model reload, no gap in the stream.
+            self.whisper_engine.lock().await.set_n_threads(n_threads.max(1));
+            return;
+        }
         let whisper = self.whisper_engine.clone();
         let res = tokio::task::spawn_blocking(move || {
             whisper
@@ -375,7 +388,9 @@ impl AppState {
         if let Ok(Err(e)) = res {
             self.set_engine_message(format!("Erreur lors du changement de périphérique : {e}"));
         }
-        self.restart_streaming_if_active().await;
+        if candle_changed {
+            self.restart_streaming_if_active().await;
+        }
     }
 
     async fn restart_streaming_if_active(&self) {
@@ -421,6 +436,9 @@ impl AppState {
         let translation_engine_changed = previous.translation.engine != new_config.translation.engine;
 
         *self.config.write().await = new_config.clone();
+        if previous.audio.capture_specs() != new_config.audio.capture_specs() {
+            self.reload_audio_sources(&new_config.audio);
+        }
         self.sync_translation_service().await;
         {
             let mut engine = self.whisper_engine.lock().await;
@@ -484,11 +502,12 @@ impl AppState {
         }
     }
 
-    async fn fallback_to_whisper(&self, reason: &str) {
+    pub(crate) async fn fallback_to_whisper(&self, reason: &str) {
         tracing::warn!("Moteur de streaming indisponible ({reason}) : retour à Whisper local.");
+        // Read Whisper first: never wait for the Whisper lock while holding the config.
+        let whisper_path = self.whisper_engine.lock().await.model_path().to_string();
         let mut cfg = self.config.write().await;
         cfg.stt.engine_type = ENGINE_WHISPER.into();
-        let whisper_path = self.whisper_engine.lock().await.model_path().to_string();
         cfg.stt.model_path = whisper_path.clone();
         if let Some(meta) = crate::stt::models::find_model_by_path(&whisper_path) {
             cfg.stt.model_id = meta.id;

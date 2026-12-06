@@ -1,20 +1,25 @@
 //! Real-time audio pipeline.
 //!
 //! ```text
-//! CPAL callback ──mono, device rate──▶ router task ──resample 16 kHz──┬─▶ VAD ─▶ segment worker (Whisper / local ASR server)
-//!                                                                      └─▶ streaming worker thread (Kyutai STT / Hibiki)
+//! capture hub (one CPAL stream per source) ──mono, device rate──▶ router task
+//!   router: one lane per source ──resample 16 kHz──┬─▶ VAD ─▶ segment worker (Whisper / local ASR server)
+//!                                                  └─▶ streaming worker thread (Kyutai STT / Hibiki, main source only)
 //! segment worker / streaming worker ──Utterance──▶ translation worker ─▶ history + SSE + GUI
 //! ```
 //!
 //! * Utterances are processed strictly in order by single workers, so subtitles never
 //!   arrive out of order.
+//! * Each source has its own resampler and VAD, so several people can speak on
+//!   separate microphones; segments carry the source's speaker name.
 //! * Heavy inference (Whisper, Kyutai, Hibiki, MADLAD) never runs on the async runtime:
 //!   it uses `spawn_blocking` or dedicated threads.
 
-use crate::audio::StreamingResampler;
+use crate::audio::{AudioChunk, StreamingResampler};
+use crate::config::{AudioConfig, MAIN_SOURCE_ID};
 use crate::server::{AppState, PipelineEvent};
 use crate::stt::models::{ENGINE_HIBIKI, ENGINE_KYUTAI, ENGINE_WHISPER};
 use crate::vad::SpeechSegmenter;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,9 +40,38 @@ pub struct Utterance {
     pub pre_translated: Option<String>,
 }
 
-/// Start the pipeline tasks. `source_rate` is the native rate of the capture device.
-pub fn spawn(state: AppState, mut audio_rx: mpsc::UnboundedReceiver<Vec<f32>>, source_rate: u32) {
-    let (segment_tx, segment_rx) = mpsc::channel::<Vec<f32>>(32);
+/// A VAD segment and the speaker of the source it came from.
+struct Segment {
+    pcm: Vec<f32>,
+    speaker: Option<String>,
+}
+
+/// Per-source resampling and voice detection.
+struct Lane {
+    rate: u32,
+    resampler: StreamingResampler,
+    segmenter: SpeechSegmenter,
+}
+
+impl Lane {
+    fn new(rate: u32, cfg: &AudioConfig) -> Self {
+        Self {
+            rate,
+            resampler: StreamingResampler::new(rate, PIPELINE_RATE),
+            segmenter: SpeechSegmenter::new(
+                PIPELINE_RATE,
+                cfg.vad_threshold,
+                cfg.vad_silence_duration_ms,
+                cfg.vad_min_speech_ms,
+                cfg.vad_max_speech_ms,
+            ),
+        }
+    }
+}
+
+/// Start the pipeline tasks.
+pub fn spawn(state: AppState, mut audio_rx: mpsc::UnboundedReceiver<AudioChunk>) {
+    let (segment_tx, segment_rx) = mpsc::channel::<Segment>(32);
     let utterance_rx = state.take_utterance_receiver();
 
     tokio::spawn(segment_worker(state.clone(), segment_rx));
@@ -46,76 +80,115 @@ pub fn spawn(state: AppState, mut audio_rx: mpsc::UnboundedReceiver<Vec<f32>>, s
     }
 
     tokio::spawn(async move {
-        let mut resampler = StreamingResampler::new(source_rate, PIPELINE_RATE);
-        let (vad_cfg, mut engine) = {
+        let (mut audio_cfg, mut engine) = {
             let cfg = state.config.read().await;
             (cfg.audio.clone(), cfg.stt.engine_type.clone())
         };
-        let mut segmenter = SpeechSegmenter::new(
-            PIPELINE_RATE,
-            vad_cfg.vad_threshold,
-            vad_cfg.vad_silence_duration_ms,
-            vad_cfg.vad_min_speech_ms,
-            vad_cfg.vad_max_speech_ms,
-        );
+        let mut lanes: HashMap<std::sync::Arc<str>, Lane> = HashMap::new();
         let mut last_config_check = Instant::now();
         let mut dropped_frames = 0usize;
-        tracing::info!(
-            "Pipeline audio démarré ({} Hz → {} Hz, 100 % en mémoire).",
-            source_rate,
-            PIPELINE_RATE
-        );
+        let mut dropped_segments = 0usize;
+        tracing::info!("Pipeline audio démarré (→ {} Hz, 100 % en mémoire).", PIPELINE_RATE);
 
         while let Some(chunk) = audio_rx.recv().await {
             if state.is_shutting_down.load(Ordering::Relaxed) {
                 break;
             }
             if last_config_check.elapsed() > Duration::from_millis(300) {
-                let cfg = state.config.read().await;
-                segmenter.update_params(
-                    cfg.audio.vad_threshold,
-                    cfg.audio.vad_silence_duration_ms,
-                    cfg.audio.vad_min_speech_ms,
-                    cfg.audio.vad_max_speech_ms,
-                );
-                engine = cfg.stt.engine_type.clone();
+                {
+                    let cfg = state.config.read().await;
+                    audio_cfg = cfg.audio.clone();
+                    if engine != cfg.stt.engine_type {
+                        // Do not carry half a sentence over to another engine.
+                        lanes.clear();
+                    }
+                    engine = cfg.stt.engine_type.clone();
+                }
+                // Forget sources that were removed.
+                lanes.retain(|id, _| {
+                    &**id == MAIN_SOURCE_ID || audio_cfg.extra_sources.iter().any(|s| s.enabled && *s.id == **id)
+                });
+                for lane in lanes.values_mut() {
+                    lane.segmenter.update_params(
+                        audio_cfg.vad_threshold,
+                        audio_cfg.vad_silence_duration_ms,
+                        audio_cfg.vad_min_speech_ms,
+                        audio_cfg.vad_max_speech_ms,
+                    );
+                }
                 last_config_check = Instant::now();
             }
             if !state.is_recording.load(Ordering::Relaxed) {
-                resampler.reset();
+                // Paused: forget buffered audio so it is not glued to the next sentence.
+                lanes.clear();
                 continue;
             }
-            let pcm16 = resampler.process(&chunk);
+
+            let lane = lanes
+                .entry(chunk.source.clone())
+                .or_insert_with(|| Lane::new(chunk.rate, &audio_cfg));
+            if lane.rate != chunk.rate {
+                // The device behind this source changed.
+                *lane = Lane::new(chunk.rate, &audio_cfg);
+            }
+            let pcm16 = lane.resampler.process(&chunk.samples);
             if pcm16.is_empty() {
                 continue;
             }
 
             if engine == ENGINE_KYUTAI || engine == ENGINE_HIBIKI {
+                // Streaming models run one session: they listen to the main source only.
+                if &*chunk.source != MAIN_SOURCE_ID {
+                    continue;
+                }
                 // While a model is (re)loading there is no worker: audio is simply skipped.
-                if state.send_to_streaming_worker(pcm16) == crate::server::state::StreamSend::Lagging {
-                    dropped_frames += 1;
-                    if dropped_frames % 50 == 1 {
-                        tracing::warn!(
-                            "Le moteur de streaming ne suit pas le temps réel (GPU trop lent ou modèle en cours de chargement) : audio ignoré."
-                        );
+                match state.send_to_streaming_worker(pcm16) {
+                    crate::server::state::StreamSend::Lagging => {
+                        dropped_frames += 1;
+                        if dropped_frames % 50 == 1 {
+                            tracing::warn!(
+                                "Le moteur de streaming ne suit pas le temps réel (GPU trop lent ou modèle en cours de chargement) : audio ignoré."
+                            );
+                        }
                     }
+                    crate::server::state::StreamSend::Dead => {
+                        if let Ok(mut slot) = state.streaming_worker.lock() {
+                            slot.take();
+                        }
+                        let st = state.clone();
+                        tokio::spawn(async move { st.fallback_to_whisper("le moteur de streaming s'est arrêté").await });
+                    }
+                    _ => {}
                 }
                 continue;
             }
 
-            if let Some(segment) = segmenter.process_chunk(&pcm16)
-                && segment_tx.send(segment).await.is_err() {
-                    break;
+            if let Some(pcm) = lane.segmenter.process_chunk(&pcm16) {
+                let speaker = audio_cfg.speaker_label(&chunk.source);
+                // Never wait here: if recognition is slower than speech, drop the newest
+                // sentence rather than letting subtitles drift minutes behind.
+                match segment_tx.try_send(Segment { pcm, speaker }) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        dropped_segments += 1;
+                        if dropped_segments % 5 == 1 {
+                            tracing::warn!(
+                                "Reconnaissance plus lente que la parole : phrase ignorée (choisissez un modèle plus léger)."
+                            );
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                 }
+            }
         }
         tracing::info!("Pipeline audio arrêté.");
     });
 }
 
 /// Sequential speech-to-text for VAD segments (Whisper local or local ASR server).
-async fn segment_worker(state: AppState, mut rx: mpsc::Receiver<Vec<f32>>) {
+async fn segment_worker(state: AppState, mut rx: mpsc::Receiver<Segment>) {
     let remote = crate::stt::RemoteAsrClient::new();
-    while let Some(segment) = rx.recv().await {
+    while let Some(Segment { pcm: segment, speaker }) = rx.recv().await {
         if state.is_shutting_down.load(Ordering::Relaxed) {
             break;
         }
@@ -149,7 +222,7 @@ async fn segment_worker(state: AppState, mut rx: mpsc::Receiver<Vec<f32>>) {
                 tracing::info!("🗣️  [STT {} ({} ms)] {}", res.model_name, res.duration_ms, trimmed);
                 state.submit_utterance(Utterance {
                     text: trimmed.to_string(),
-                    speaker: res.speaker,
+                    speaker: speaker.or(res.speaker),
                     language: res.language,
                     stt_ms: res.duration_ms,
                     model_name: res.model_name,
@@ -178,11 +251,67 @@ async fn transcribe_whisper(
     .map_err(|e| format!("tâche Whisper interrompue : {e}"))?
 }
 
+/// Lines Whisper invents on silence or noise (learnt from subtitled videos).
+const HALLUCINATIONS: &[&str] = &[
+    "sous-titres réalisés par la communauté d'amara.org",
+    "sous-titrage st' 501",
+    "sous-titrage société radio-canada",
+    "merci d'avoir regardé",
+    "merci d'avoir regardé cette vidéo",
+    "merci de votre attention",
+    "thank you for watching",
+    "thanks for watching",
+    "subtitles by the amara.org community",
+    "please subscribe",
+    "♪",
+];
+
 fn is_blank_transcript(text: &str) -> bool {
-    text.is_empty()
-        || ["[blank_audio]", "[silence]", "(silence)", "[music]", "[musique]"]
+    if text.is_empty()
+        || ["[blank_audio]", "[silence]", "(silence)", "[music]", "[musique]", "(musique)"]
             .iter()
             .any(|t| text.eq_ignore_ascii_case(t))
+    {
+        return true;
+    }
+    let normalized: String = text
+        .to_lowercase()
+        .replace('\u{2019}', "'")
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | '?' | '…' | '-'))
+        .to_string();
+    normalized.contains("amara.org") || HALLUCINATIONS.iter().any(|h| normalized == *h)
+}
+
+/// "pt-BR" -> "pt".
+pub fn lang_primary(code: &str) -> String {
+    code.trim().to_ascii_lowercase().split(['-', '_']).next().unwrap_or_default().to_string()
+}
+
+/// Settings the streaming threads need for every word, refreshed twice a second
+/// instead of locking the configuration on each word.
+struct LiveSettings {
+    source_lang: String,
+    target_lang: String,
+    speaker: Option<String>,
+    read_at: Instant,
+}
+
+impl LiveSettings {
+    fn read(state: &AppState) -> Self {
+        let cfg = state.config.blocking_read();
+        Self {
+            source_lang: effective_source_lang(&cfg),
+            target_lang: cfg.translation.target_lang.clone(),
+            speaker: cfg.audio.speaker_label(MAIN_SOURCE_ID),
+            read_at: Instant::now(),
+        }
+    }
+
+    fn refresh(&mut self, state: &AppState) {
+        if self.read_at.elapsed() > Duration::from_millis(500) {
+            *self = Self::read(state);
+        }
+    }
 }
 
 pub fn effective_source_lang(cfg: &crate::config::AppConfig) -> String {
@@ -201,8 +330,19 @@ async fn translation_worker(state: AppState, mut rx: mpsc::UnboundedReceiver<Utt
             break;
         }
         let target_lang = state.config.read().await.translation.target_lang.clone();
+        let mut original = utt.text.clone();
+        let mut source_lang = utt.language.clone();
         let (translated, trans_ms) = match &utt.pre_translated {
-            Some(t) => (t.clone(), 0),
+            Some(t) if lang_primary(&target_lang) == "en" => (t.clone(), 0),
+            Some(english) => {
+                // Hibiki only speaks English: translate its output into the chosen language,
+                // and show the English line as the original.
+                let svc = state.translation_service.read().await;
+                let res = svc.translate(english, "en", &target_lang).await;
+                original = english.clone();
+                source_lang = "en".to_string();
+                (res.translated_text, res.duration_ms)
+            }
             None => {
                 let svc = state.translation_service.read().await;
                 let res = svc.translate(&utt.text, &utt.language, &target_lang).await;
@@ -217,10 +357,10 @@ async fn translation_worker(state: AppState, mut rx: mpsc::UnboundedReceiver<Utt
             }
         };
         let event = PipelineEvent::new(
-            utt.text,
+            original,
             translated,
             utt.speaker,
-            utt.language,
+            source_lang,
             target_lang,
             utt.stt_ms,
             trans_ms,
@@ -248,10 +388,23 @@ pub struct StreamingWorker {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerSend {
+    Sent,
+    /// Buffer full: the model is slower than real time.
+    Full,
+    /// The worker thread has stopped (crash or model error).
+    Dead,
+}
+
 impl StreamingWorker {
     /// Try to hand 16 kHz audio to the worker without blocking the router.
-    pub fn try_send(&self, pcm16: Vec<f32>) -> bool {
-        self.tx.try_send(pcm16).is_ok()
+    pub fn try_send(&self, pcm16: Vec<f32>) -> WorkerSend {
+        match self.tx.try_send(pcm16) {
+            Ok(()) => WorkerSend::Sent,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => WorkerSend::Full,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => WorkerSend::Dead,
+        }
     }
 }
 
@@ -368,27 +521,23 @@ fn run_kyutai(
     let model_name = format!("Kyutai STT 1B ({device_label})");
     let mut up = StreamingResampler::new(PIPELINE_RATE, crate::stt::kyutai_engine::SAMPLE_RATE);
     let mut words: Vec<String> = Vec::new();
-    let mut sentence_started = Instant::now();
     let mut last_audio = Instant::now();
     let mut rtf = RtfMeter::new();
     let delay_ms = (model.audio_delay_s() * 1000.0) as u128;
+    let mut live = LiveSettings::read(&state);
     tracing::info!("Kyutai STT en écoute sur {}.", device_label);
 
-    let finalize = |words: &mut Vec<String>, started: Instant| {
+    let finalize = |words: &mut Vec<String>, live: &LiveSettings| {
         if words.is_empty() {
             return;
         }
         let text = words.join(" ");
         words.clear();
-        let cfg = state.config.blocking_read();
-        let lang = effective_source_lang(&cfg);
-        drop(cfg);
         tracing::info!("🗣️  [{}] {}", model_name, text);
-        let _ = started;
         state.submit_utterance(Utterance {
             text,
-            speaker: None,
-            language: lang,
+            speaker: live.speaker.clone(),
+            language: live.source_lang.clone(),
             stt_ms: delay_ms,
             model_name: model_name.clone(),
             pre_translated: None,
@@ -425,38 +574,31 @@ fn run_kyutai(
                 continue;
             }
         };
+        live.refresh(&state);
         for ev in events {
             match ev {
                 KyutaiEvent::Word { text, .. } => {
-                    if words.is_empty() {
-                        sentence_started = Instant::now();
-                    }
                     let ends_sentence = text.ends_with(['.', '?', '!']);
                     words.push(text);
                     let partial = words.join(" ");
-                    let lang = {
-                        let cfg = state.config.blocking_read();
-                        effective_source_lang(&cfg)
-                    };
-                    let target = state.config.blocking_read().translation.target_lang.clone();
                     let _ = state.event_tx.send(PipelineEvent::new_streaming(
                         partial,
                         String::new(),
-                        None,
-                        lang,
-                        target,
+                        live.speaker.clone(),
+                        live.source_lang.clone(),
+                        live.target_lang.clone(),
                         delay_ms,
                         model_name.clone(),
                     ));
                     if (ends_sentence && words.len() >= 3) || words.len() >= 40 {
-                        finalize(&mut words, sentence_started);
+                        finalize(&mut words, &live);
                     }
                 }
-                KyutaiEvent::EndOfTurn => finalize(&mut words, sentence_started),
+                KyutaiEvent::EndOfTurn => finalize(&mut words, &live),
             }
         }
     }
-    finalize(&mut words, sentence_started);
+    finalize(&mut words, &live);
     tracing::info!("Kyutai STT arrêté.");
 }
 
@@ -474,9 +616,10 @@ fn run_hibiki(
     let mut last_audio = Instant::now();
     let mut flushed_after_pause = true;
     let mut rtf = RtfMeter::new();
+    let mut live = LiveSettings::read(&state);
     tracing::info!("Hibiki (FR → EN) en écoute sur {}.", device_label);
 
-    let publish_final = |sentence: &mut String| {
+    let publish_final = |sentence: &mut String, live: &LiveSettings| {
         let text = sentence.trim().to_string();
         sentence.clear();
         if text.is_empty() {
@@ -485,7 +628,7 @@ fn run_hibiki(
         tracing::info!("🌐 [{}] {}", model_name, text);
         state.submit_utterance(Utterance {
             text: String::new(),
-            speaker: None,
+            speaker: live.speaker.clone(),
             language: "fr".to_string(),
             stt_ms: 0,
             model_name: model_name.clone(),
@@ -521,7 +664,7 @@ fn run_hibiki(
                             sentence.push_str(piece);
                         }
                     }
-                    publish_final(&mut sentence);
+                    publish_final(&mut sentence, &live);
                     model.reset();
                     continue;
                 } else {
@@ -545,18 +688,26 @@ fn run_hibiki(
             changed = true;
             let trimmed = sentence.trim_end();
             if trimmed.ends_with(['.', '?', '!']) && trimmed.split_whitespace().count() >= 3 {
-                publish_final(&mut sentence);
+                publish_final(&mut sentence, &live);
                 changed = false;
             }
         }
+        live.refresh(&state);
         if changed && !sentence.trim().is_empty() {
-            let target = "en".to_string();
+            let partial = sentence.trim().to_string();
+            // When the chosen language is not English, the English text is only the
+            // original line: the translation follows at the end of the sentence.
+            let (original, translated) = if lang_primary(&live.target_lang) == "en" {
+                (String::new(), partial)
+            } else {
+                (partial, String::new())
+            };
             let _ = state.event_tx.send(PipelineEvent::new_streaming(
-                String::new(),
-                sentence.trim().to_string(),
-                None,
+                original,
+                translated,
+                live.speaker.clone(),
                 "fr".to_string(),
-                target,
+                live.target_lang.clone(),
                 0,
                 model_name.clone(),
             ));
@@ -564,15 +715,64 @@ fn run_hibiki(
         // Long silence: close the sentence and recycle long sessions.
         let silent_for = silent_since.map(|t| t.elapsed()).unwrap_or_default();
         if silent_for > Duration::from_secs(4) && !sentence.trim().is_empty() {
-            publish_final(&mut sentence);
+            publish_final(&mut sentence, &live);
         }
         if model.should_recycle(silent_for > Duration::from_secs(2)) {
             tracing::debug!("Hibiki : nouvelle session ({} pas).", model.session_steps());
-            publish_final(&mut sentence);
+            publish_final(&mut sentence, &live);
             model.reset();
             up.reset();
         }
     }
-    publish_final(&mut sentence);
+    publish_final(&mut sentence, &live);
     tracing::info!("Hibiki arrêté.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_hallucinations_are_dropped() {
+        assert!(is_blank_transcript(""));
+        assert!(is_blank_transcript("[BLANK_AUDIO]"));
+        assert!(is_blank_transcript("Sous-titres réalisés par la communauté d'Amara.org"));
+        assert!(is_blank_transcript("Merci d\u{2019}avoir regardé !"));
+        assert!(is_blank_transcript("Thank you for watching."));
+        assert!(!is_blank_transcript("Merci d'avoir regardé le match hier soir avec nous."));
+        assert!(!is_blank_transcript("Bonjour à tous"));
+    }
+
+    #[test]
+    fn segments_are_dropped_not_queued_when_recognition_lags() {
+        let (tx, _rx) = mpsc::channel::<Segment>(1);
+        assert!(tx.try_send(Segment { pcm: vec![0.0], speaker: None }).is_ok());
+        assert!(matches!(
+            tx.try_send(Segment { pcm: vec![0.0], speaker: None }),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+    }
+
+    #[test]
+    fn dead_streaming_worker_is_detected() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(1);
+        let worker = StreamingWorker {
+            kind: StreamingKind::KyutaiStt,
+            device_label: "test".into(),
+            tx,
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        };
+        assert_eq!(worker.try_send(vec![0.0]), WorkerSend::Sent);
+        assert_eq!(worker.try_send(vec![0.0]), WorkerSend::Full);
+        drop(rx);
+        assert_eq!(worker.try_send(vec![0.0]), WorkerSend::Dead);
+    }
+
+    #[test]
+    fn language_codes_reduce_to_primary_tag() {
+        assert_eq!(lang_primary("pt-BR"), "pt");
+        assert_eq!(lang_primary(" EN "), "en");
+        assert_eq!(lang_primary("zh_Hant"), "zh");
+    }
 }
