@@ -28,7 +28,7 @@ Real-time speech recognition and translation pipeline written in **Rust** for **
 | **STT / ASR Models** | Whisper Tiny only | **Whisper** (Metal / CUDA / Vulkan / ROCm / CPU), **Kyutai STT 1B streaming** (Candle, Metal / CUDA / CPU), optional local OpenAI-compatible server |
 | **Translation** | Online APIs | **100% local**: MADLAD-400 3B in-process, Kyutai Hibiki (FR→EN speech), or a local LLM server (LM Studio / Ollama) |
 | **ASR Server Lifecycle** | Manual / Separate scripts | **100% automatic start & shutdown** based on selected model (`.venv`, `python3`, `python`, `py -3`) |
-| **OBS Studio Overlay** | Opaque static web page | **Dedicated transparent OBS overlay (`/obs`)** with customizable themes (Dual, Glow, Netflix, Boxed) |
+| **OBS Studio Overlay** | Opaque static web page | **Dedicated transparent OBS overlay (`/obs`)**, styled from the app with a live preview (3 styles, position, size, colours, speaker names) |
 | **VAD Customization** | Fixed hardcoded parameters | **Live-tunable RMS sensitivity, end-of-speech silence, and segment durations** |
 | **Disk I/O** | Continuous WAV file reads/writes | **Zero disk writes**: 100% in-memory streaming (*in-memory ring buffers*) |
 | **Hardware Acceleration** | PyTorch / CTranslate2 CPU | **Metal GPU (Apple Silicon)** by default on macOS, optional **CUDA / Vulkan / ROCm** + multithreaded CPU on Windows & Linux |
@@ -72,7 +72,8 @@ VoiceBridge/
     ├── main.rs                 # Entry point, Tokio runtime orchestration, and GPUI launch
     ├── config.rs               # Configuration schema & JSON persistence
     ├── audio/                  # CPAL audio module
-    │   ├── capture.rs          # Microphone stream capture & in-memory buffer management
+    │   ├── capture.rs          # Input / loopback stream capture & in-memory buffers
+    │   ├── hub.rs              # Several audio sources at once (one per speaker), auto-recovery
     │   ├── resampler.rs        # Real-time 16 kHz mono resampling
     │   └── mod.rs              # Device manager exports
     ├── vad/                    # Voice Activity Detection (VAD)
@@ -87,6 +88,7 @@ VoiceBridge/
     │   ├── engine.rs           # TranslationService (MADLAD-400 / local LLM / off)
     │   ├── madlad_engine.rs    # MADLAD-400 3B (quantized T5) in-process with Candle
     │   ├── hibiki_engine.rs    # Kyutai Hibiki simultaneous FR→EN speech translation
+    │   ├── support.rs          # Which languages each model understands / produces
     │   └── mod.rs              # Exports
     ├── ml/                     # Candle device selection & pure-Rust SentencePiece decoder
     ├── pipeline.rs             # Audio router, VAD segment worker, streaming workers, translation queue
@@ -164,20 +166,51 @@ To display live translated subtitles in OBS Studio:
 3. Recommended dimensions: **Width `1920`, Height `250`**.
 4. The background is **100% transparent** and composites cleanly without chroma keying.
 
-### Customizable URL Parameters
+### Styling the overlay
 
-- `mode=dual`: Small original transcription on top + large translation below (default).
-- `mode=translated`: Translation only.
-- `mode=source`: Original transcription only.
-- `theme=glow` (Cyber Neon), `theme=netflix` (Cinematic), `theme=boxed` (Studio crisp box).
-- `size=34`: Font size in pixels.
-- `fade=6`: Auto-fade after 6 seconds of silence (`0` to keep visible).
+Open the **Incrustation** tab in the app: text shown, position, size, style
+(`band`, `outline`, `paper`), text and name colours, fade delay and speaker names,
+with a live preview. OBS picks up changes within two seconds, no need to edit the URL.
 
-Example:
+URL parameters still work and take priority over the app settings:
+
+- `mode=dual` (original + translation), `mode=translated`, `mode=source`.
+- `theme=band` (dark band), `theme=outline` (outlined text, no background), `theme=paper` (light card).
+- `pos=bottom|center|top`, `size=36` (pixels at 1080p), `fade=6` (`0` keeps the text visible).
+- `speaker=false` hides the speaker names.
 
 ```text
-http://localhost:3000/obs?mode=dual&theme=glow&size=34&fade=6
+http://localhost:3000/obs?mode=dual&theme=outline&size=40&fade=6
 ```
+
+---
+
+## 🎙️ Several speakers & virtual audio sources
+
+The **Audio** tab lets you add sources next to the main microphone; each one is a
+speaker with its own name, shown on the subtitles.
+
+- **Windows**: any microphone, plus the sound of any output device
+  (Discord, a browser, a game) captured directly in loopback.
+- **macOS**: install a virtual device such as BlackHole; it appears as a microphone.
+- **Linux**: PulseAudio / PipeWire "Monitor of …" devices appear as microphones.
+
+A source that is unplugged is reported in the app and reopened automatically when it
+comes back. Live models (Kyutai, Hibiki) listen to the main microphone only; Whisper
+handles every source.
+
+## 🌍 Languages and model limits
+
+| Model | Understands | Produces |
+| :--- | :--- | :--- |
+| Kyutai STT (live) | French, English | text word by word |
+| Whisper | 99 languages | text per sentence |
+| Hibiki (live) | French only | English speech translation; other targets go through MADLAD |
+| MADLAD-400 | any text | ~400 target languages |
+| Local LLM | any text | depends on the model |
+
+The **Langues** tab shows these limits for the selected mode and warns about
+combinations that cannot work (for example Kyutai with a Spanish speaker).
 
 ---
 

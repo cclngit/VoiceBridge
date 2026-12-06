@@ -170,6 +170,33 @@ impl WhisperEngine {
         })
     }
 
+    /// Engine with no model loaded (model missing or failed to load). Transcription
+    /// returns an error until a model is activated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn unloaded(
+        model_path: &str,
+        language: &str,
+        n_threads: usize,
+        use_gpu: bool,
+        gpu_backend: &str,
+        gpu_device: i32,
+        flash_attn: bool,
+    ) -> Self {
+        Self {
+            inner: None,
+            shutting_down: false,
+            language: language.to_string(),
+            n_threads: n_threads.max(1) as i32,
+            model_path: model_path.to_string(),
+            model_name: "Whisper (non chargé)".to_string(),
+            use_gpu,
+            gpu_backend: gpu_backend.to_string(),
+            gpu_device,
+            flash_attn,
+            active_hw_label: "—".to_string(),
+        }
+    }
+
     pub fn active_hardware_label(&self) -> &str {
         &self.active_hw_label
     }

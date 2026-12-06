@@ -40,6 +40,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/models/download-progress", get(download_progress_handler))
         .route("/api/translation/engine", post(translation_engine_handler))
         .route("/api/devices", get(get_devices_handler))
+        .route("/api/obs/style", get(obs_style_handler))
         .route("/api/toggle-mic", post(toggle_mic_handler))
         .route("/api/test-stt", post(test_stt_handler))
         // No CORS layer on purpose: the UI and the OBS overlay are served from this
@@ -246,6 +247,12 @@ async fn get_devices_handler() -> Json<Vec<DeviceInfo>> {
     Json(AudioDeviceManager::list_input_devices())
 }
 
+/// Style of the OBS overlay, polled by the overlay page so changes apply live.
+async fn obs_style_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let obs = state.config.read().await.obs.clone();
+    ([(header::CACHE_CONTROL, "no-store")], Json(obs))
+}
+
 #[derive(Serialize)]
 struct TestSttResponse {
     success: bool,
@@ -356,6 +363,24 @@ mod tests {
         let h = headers(&[("host", "192.168.1.10:3000")]);
         assert!(check_request(&Method::GET, &h, "127.0.0.1").is_err());
         assert!(check_request(&Method::GET, &h, "0.0.0.0").is_ok());
+    }
+
+    #[test]
+    fn web_pages_do_not_multiply_event_streams() {
+        // A new EventSource per error, without closing the old one, used to pile up.
+        for (name, page) in [("obs", OBS_HTML), ("index", INDEX_HTML)] {
+            assert!(page.contains("es.close()"), "{name}.html must close the stream before retrying");
+        }
+    }
+
+    #[test]
+    fn overlay_follows_the_style_set_in_the_app() {
+        assert!(OBS_HTML.contains("/api/obs/style"));
+        for theme in ["theme-band", "theme-outline", "theme-paper"] {
+            assert!(OBS_HTML.contains(theme), "{theme}");
+        }
+        // Event text is never injected as HTML.
+        assert!(!OBS_HTML.contains("innerHTML = `"));
     }
 
     #[test]

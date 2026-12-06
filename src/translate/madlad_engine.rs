@@ -66,7 +66,8 @@ impl MadladTranslator {
             return Ok(String::new());
         }
         let lang = normalize_lang(target_lang);
-        if !self.supports_target(&lang) {
+        // `supports_target` normalises by itself: pass the raw code ("zh-TW" -> zh_Hant).
+        if !self.supports_target(target_lang) {
             return Err(format!("MADLAD-400 does not support target language '{lang}'"));
         }
         let mut out = Vec::new();

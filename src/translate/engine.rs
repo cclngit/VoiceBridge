@@ -55,7 +55,7 @@ struct ChatChoice {
 #[derive(Default)]
 struct MadladSlot {
     loaded: Option<(PathBuf, MadladTranslator)>,
-    last_error: Option<(PathBuf, String)>,
+    last_error: Option<(PathBuf, String, Instant)>,
 }
 
 pub struct TranslationService {
@@ -288,9 +288,12 @@ fn ensure_madlad_loaded(
     if slot.loaded.as_ref().is_some_and(|(d, _)| d == dir) {
         return Ok(());
     }
-    if let Some((d, err)) = &slot.last_error
+    // A model that failed to load (missing, or e.g. out of GPU memory) is not reloaded
+    // for every sentence: wait a minute before trying again.
+    if let Some((d, err, at)) = &slot.last_error
         && d == dir
-        && !crate::stt::models::is_model_id_installed(crate::stt::models::MADLAD_MODEL_ID)
+        && (at.elapsed() < Duration::from_secs(60)
+            || !crate::stt::models::is_model_id_installed(crate::stt::models::MADLAD_MODEL_ID))
     {
         return Err(err.clone());
     }
@@ -307,7 +310,7 @@ fn ensure_madlad_loaded(
             let msg = format!(
                 "modèle MADLAD-400 non installé ou illisible ({e}). Installez-le depuis l'onglet Modèles."
             );
-            slot.last_error = Some((dir.to_path_buf(), msg.clone()));
+            slot.last_error = Some((dir.to_path_buf(), msg.clone(), Instant::now()));
             Err(msg)
         }
     }
@@ -335,6 +338,17 @@ fn language_name(code: &str) -> String {
         "ko" => "Korean",
         "ru" => "Russian",
         "ar" => "Arabic",
+        "nl" => "Dutch",
+        "pl" => "Polish",
+        "uk" => "Ukrainian",
+        "tr" => "Turkish",
+        "hi" => "Hindi",
+        "vi" => "Vietnamese",
+        "id" => "Indonesian",
+        "sv" => "Swedish",
+        "el" => "Greek",
+        "cs" => "Czech",
+        "ro" => "Romanian",
         other => return other.to_string(),
     }
     .to_string()
@@ -355,6 +369,13 @@ mod tests {
             None,
             PathBuf::from("models/__missing_madlad__"),
         )
+    }
+
+    #[test]
+    fn llm_prompt_names_every_offered_language() {
+        for (code, _) in crate::translate::support::OFFERED_LANGUAGES {
+            assert_ne!(language_name(code), *code, "no English name for {code}");
+        }
     }
 
     #[tokio::test]

@@ -1928,13 +1928,13 @@
                         const hwBadge = document.getElementById('header-metal-badge');
                         if (hwBadge) hwBadge.textContent = data.hardware_backend;
                         const footerHw = document.getElementById('footer-hw-info');
-                        if (footerHw) footerHw.innerHTML = `VoiceBridge &bull; Zéro I/O Disque &bull; Accélération Hardware ${data.hardware_backend}`;
+                        if (footerHw) footerHw.innerHTML = `VoiceBridge &bull; Zéro I/O Disque &bull; Accélération Hardware ${escapeHtml(data.hardware_backend)}`;
                     }
 
                     const shortModel = data.stt_model.split('/').pop();
                     footerModelName.textContent = shortModel;
                     const srcDisplay = (data.source_lang === 'auto') ? 'AUTO' : data.source_lang.toUpperCase();
-                    headerEngineLabel.innerHTML = `&bull; ${shortModel} &bull; <span style="color:#a5b4fc">${srcDisplay}</span> &rarr; <span style="color:#38bdf8">${data.target_lang.toUpperCase()}</span>`;
+                    headerEngineLabel.innerHTML = `&bull; ${escapeHtml(shortModel)} &bull; <span style="color:#a5b4fc">${escapeHtml(srcDisplay)}</span> &rarr; <span style="color:#38bdf8">${escapeHtml(data.target_lang.toUpperCase())}</span>`;
                     sourceBadge.textContent = srcDisplay;
                     targetBadge.textContent = data.target_lang.toUpperCase();
 
@@ -2002,7 +2002,9 @@
                     console.error('SSE JSON error:', err);
                 }
             };
-            es.onerror = () => setTimeout(initSse, 2000);
+            // Close before retrying: EventSource also reconnects on its own, and a new
+            // one per error would multiply the streams.
+            es.onerror = () => { es.close(); setTimeout(initSse, 2000); };
         }
 
         function handlePipelineEvent(event) {
@@ -2045,10 +2047,10 @@
             const row = document.createElement('div');
             row.className = 'feed-item';
             row.innerHTML = `
-                <div class="item-time">${event.timestamp}</div>
+                <div class="item-time">${escapeHtml(event.timestamp)}</div>
                 <div class="item-source">${event.speaker ? `<strong>[${escapeHtml(event.speaker)}]</strong> ` : ''}${escapeHtml(event.original_text)}</div>
                 <div class="item-target">${escapeHtml(event.translated_text)}</div>
-                <div class="item-latency">${event.total_duration_ms} ms</div>
+                <div class="item-latency">${Number(event.total_duration_ms) || 0} ms</div>
             `;
             feedContainer.prepend(row);
         }

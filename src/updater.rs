@@ -156,9 +156,46 @@ pub async fn download(info: &UpdateInfo, progress: Arc<AtomicU8>) -> Result<Path
     if info.asset_name.contains(['/', '\\']) || info.asset_name.contains("..") {
         return Err("Nom d'installeur invalide.".into());
     }
-    let dir = std::env::temp_dir().join("VoiceBridge-update");
-    tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("Dossier temporaire : {e}"))?;
+    cleanup_old_downloads();
+    let dir = fresh_download_dir().map_err(|e| format!("Dossier temporaire : {e}"))?;
     let path = dir.join(&info.asset_name);
+    let res = download_into(info, &path, progress).await;
+    if res.is_err() {
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+    res
+}
+
+const UPDATE_DIR_PREFIX: &str = "VoiceBridge-update-";
+
+/// New folder with an unpredictable name, created by us (fails if it already
+/// exists, so another local user cannot prepare it in a shared temp directory).
+fn fresh_download_dir() -> std::io::Result<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let dir = std::env::temp_dir().join(format!("{UPDATE_DIR_PREFIX}{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Remove installers left by earlier updates (they can weigh hundreds of MB).
+pub fn cleanup_old_downloads() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if (name.starts_with(UPDATE_DIR_PREFIX) || name == "VoiceBridge-update")
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+async fn download_into(info: &UpdateInfo, path: &std::path::Path, progress: Arc<AtomicU8>) -> Result<PathBuf, String> {
+    let path = path.to_path_buf();
 
     let client = http_client(Duration::from_secs(30 * 60))?;
     let resp = client

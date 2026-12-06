@@ -117,6 +117,13 @@ pub struct SystemStatus {
     pub engine_message: String,
 }
 
+/// Graphics cards do not change while the app runs: enumerate them once (the web
+/// interface asks for the status every 1.5 s).
+fn cached_gpu_devices() -> Vec<GpuDeviceInfo> {
+    static CACHE: std::sync::OnceLock<Vec<GpuDeviceInfo>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(crate::stt::list_gpu_devices).clone()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamSend {
     Sent,
@@ -124,6 +131,8 @@ pub enum StreamSend {
     Lagging,
     /// No streaming model loaded (yet).
     NoWorker,
+    /// The worker thread has stopped.
+    Dead,
 }
 
 #[derive(Clone)]
@@ -144,6 +153,10 @@ pub struct AppState {
     pub engine_message: Arc<std::sync::Mutex<String>>,
     pub download_status: Arc<RwLock<DownloadStatus>>,
     pub translation_service: Arc<RwLock<TranslationService>>,
+    /// Live audio sources (None when a WAV file replaces the microphone).
+    pub capture: Option<Arc<crate::audio::CaptureHub>>,
+    /// Port the web server listens on (may differ from the configured one).
+    pub http_port: u16,
     utterance_tx: mpsc::UnboundedSender<Utterance>,
     utterance_rx: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<Utterance>>>>,
 }
@@ -159,8 +172,10 @@ impl AppState {
         whisper_engine: Arc<Mutex<WhisperEngine>>,
         download_status: Arc<RwLock<DownloadStatus>>,
         translation_service: Arc<RwLock<TranslationService>>,
+        capture: Option<Arc<crate::audio::CaptureHub>>,
     ) -> Self {
         let (utterance_tx, utterance_rx) = mpsc::unbounded_channel();
+        let config_port = config.server.port;
         Self {
             event_tx,
             history: Arc::new(RwLock::new(VecDeque::with_capacity(100))),
@@ -175,6 +190,8 @@ impl AppState {
             engine_message: Arc::new(std::sync::Mutex::new(String::new())),
             download_status,
             translation_service,
+            http_port: config_port,
+            capture,
             utterance_tx,
             utterance_rx: Arc::new(std::sync::Mutex::new(Some(utterance_rx))),
         }
@@ -185,6 +202,9 @@ impl AppState {
     pub fn shutdown_sync(&self) {
         self.is_shutting_down.store(true, Ordering::SeqCst);
         self.is_recording.store(false, Ordering::SeqCst);
+        if let Some(hub) = &self.capture {
+            hub.shutdown();
+        }
         if let Ok(mut slot) = self.streaming_worker.lock() {
             slot.take();
         }
@@ -198,6 +218,40 @@ impl AppState {
         tracing::warn!("Whisper toujours occupé après 2 s : arrêt sans libération explicite.");
     }
 
+    /// Open, change or close audio sources to match the configuration.
+    pub fn reload_audio_sources(&self, audio: &crate::config::AudioConfig) {
+        if let Some(hub) = &self.capture {
+            hub.apply(audio.capture_specs());
+        }
+    }
+
+    /// Change the audio settings from the GUI thread, save them and reopen the
+    /// sources that changed. Must not be called from inside the async runtime.
+    pub fn update_audio_blocking(&self, f: impl FnOnce(&mut crate::config::AudioConfig)) {
+        let audio = {
+            let mut cfg = self.config.blocking_write();
+            f(&mut cfg.audio);
+            cfg.sanitize();
+            let _ = cfg.save_default();
+            cfg.audio.clone()
+        };
+        self.reload_audio_sources(&audio);
+    }
+
+    /// Change the OBS overlay style from the GUI thread and save it. The overlay
+    /// picks the new style up within a couple of seconds.
+    pub fn update_obs_blocking(&self, f: impl FnOnce(&mut crate::config::ObsConfig)) {
+        let mut cfg = self.config.blocking_write();
+        f(&mut cfg.obs);
+        cfg.obs.sanitize();
+        let _ = cfg.save_default();
+    }
+
+    /// Live state of each audio source (device opened, error, level).
+    pub fn audio_sources_status(&self) -> std::collections::HashMap<String, crate::audio::SourceStatus> {
+        self.capture.as_ref().map(|h| h.status()).unwrap_or_default()
+    }
+
     pub(crate) fn take_utterance_receiver(&self) -> Option<mpsc::UnboundedReceiver<Utterance>> {
         self.utterance_rx.lock().ok().and_then(|mut r| r.take())
     }
@@ -209,9 +263,10 @@ impl AppState {
     /// Forward 16 kHz audio to the streaming worker without blocking.
     pub fn send_to_streaming_worker(&self, pcm16: Vec<f32>) -> StreamSend {
         match self.streaming_worker.lock() {
-            Ok(slot) => match slot.as_ref() {
-                Some(w) if w.try_send(pcm16) => StreamSend::Sent,
-                Some(_) => StreamSend::Lagging,
+            Ok(slot) => match slot.as_ref().map(|w| w.try_send(pcm16)) {
+                Some(crate::pipeline::WorkerSend::Sent) => StreamSend::Sent,
+                Some(crate::pipeline::WorkerSend::Full) => StreamSend::Lagging,
+                Some(crate::pipeline::WorkerSend::Dead) => StreamSend::Dead,
                 None => StreamSend::NoWorker,
             },
             Err(_) => StreamSend::NoWorker,
@@ -280,7 +335,7 @@ impl AppState {
             gpu_backend: cfg.stt.gpu_backend.clone(),
             gpu_device: cfg.stt.gpu_device,
             flash_attn: cfg.stt.flash_attn,
-            gpu_devices: crate::stt::list_gpu_devices(),
+            gpu_devices: cached_gpu_devices(),
             compiled_gpu_backends: crate::stt::compiled_gpu_backends()
                 .into_iter()
                 .map(|s| s.to_string())

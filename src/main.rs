@@ -16,7 +16,7 @@ mod translate;
 mod updater;
 mod vad;
 
-use audio::{AudioCapture, AudioDeviceManager};
+use audio::{AudioChunk, AudioDeviceManager, CaptureHub};
 use clap::Parser;
 use config::AppConfig;
 use server::{create_router, AppState, PipelineEvent};
@@ -109,9 +109,9 @@ fn probe_gpu() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// Feed a WAV file into the pipeline at real-time speed, followed by silence.
 fn spawn_wav_input(
     path: &std::path::Path,
-    audio_tx: mpsc::UnboundedSender<Vec<f32>>,
+    audio_tx: mpsc::UnboundedSender<AudioChunk>,
     rms_tx: watch::Sender<f32>,
-) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (pcm, rate) = audio::wav::read_wav_mono(path)?;
     tracing::info!(
         "Entrée audio : fichier {} ({:.1} s à {} Hz) au lieu du micro.",
@@ -128,7 +128,12 @@ fn spawn_wav_input(
         loop {
             let block = it.next().unwrap_or(&silence);
             let _ = rms_tx.send(audio::calculate_rms(block));
-            if audio_tx.send(block.to_vec()).is_err() {
+            let chunk = AudioChunk {
+                source: std::sync::Arc::from(config::MAIN_SOURCE_ID),
+                rate,
+                samples: block.to_vec(),
+            };
+            if audio_tx.send(chunk).is_err() {
                 break;
             }
             sent += block.len();
@@ -138,7 +143,7 @@ fn spawn_wav_input(
             }
         }
     })?;
-    Ok(rate)
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -240,9 +245,9 @@ fn startup_whisper_path(config: &AppConfig) -> (String, String) {
     }
 }
 
-fn stop_capture(capture: &Option<AudioCapture>) {
-    if let Some(c) = capture {
-        c.set_active(false);
+fn stop_capture(capture: &Option<Arc<CaptureHub>>) {
+    if let Some(hub) = capture {
+        hub.set_active(false);
     }
 }
 
@@ -251,7 +256,19 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     attach_parent_console_if_needed();
 
     let launch_cwd = std::env::current_dir().ok();
-    let args = Args::parse();
+    let mut args = Args::parse();
+    // The working directory moves to the app data folder below: resolve relative
+    // command-line paths against the folder the user launched from first.
+    if let Some(cwd) = &launch_cwd {
+        if let Some(wav) = args.input_wav.as_mut().filter(|p| p.is_relative()) {
+            *wav = cwd.join(&*wav);
+        }
+        if let Some(model) = args.model.as_mut().filter(|m| std::path::Path::new(m.as_str()).is_relative())
+            && cwd.join(&*model).is_file()
+        {
+            *model = cwd.join(&*model).to_string_lossy().into_owned();
+        }
+    }
     ensure_writable_app_workdir();
 
     tracing_subscriber::fmt()
@@ -351,24 +368,65 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    // Installers from a previous update are no longer needed.
+    rt.spawn_blocking(updater::cleanup_old_downloads);
 
     let (app_state, audio_capture, bound_addr) = rt.block_on(async {
         let download_status = Arc::new(tokio::sync::RwLock::new(stt::DownloadStatus::default()));
         let (whisper_path, whisper_url) = startup_whisper_path(&config);
-        stt::downloader::ensure_model_exists(&whisper_path, &whisper_url, &download_status).await?;
         if config.stt.engine_type == ENGINE_WHISPER {
             config.stt.model_path = whisper_path.clone();
         }
-
-        let whisper_engine = Arc::new(tokio::sync::Mutex::new(WhisperEngine::new_with_gpu_options(
-            &whisper_path,
-            &config.stt.language,
-            config.stt.n_threads,
-            config.stt.use_gpu,
-            &config.stt.gpu_backend,
-            config.stt.gpu_device,
-            config.stt.flash_attn,
-        )?));
+        // Never block or quit before the window opens: a missing catalog model is
+        // downloaded in the background (with progress in the interface), and a model
+        // that fails to load leaves Whisper unloaded with a message.
+        let whisper_meta = find_model_by_path(&whisper_path);
+        let mut whisper_present = match &whisper_meta {
+            Some(meta) => is_model_installed(meta),
+            None => std::path::Path::new(&whisper_path).is_file(),
+        };
+        let mut startup_notice: Option<String> = None;
+        if !whisper_present && whisper_meta.is_none() {
+            // Custom model path given on the command line: fetch it now, as before.
+            match stt::downloader::ensure_model_exists(&whisper_path, &whisper_url, &download_status).await {
+                Ok(()) => whisper_present = true,
+                Err(e) => startup_notice = Some(format!("Modèle Whisper indisponible : {e}")),
+            }
+        }
+        let unloaded = || {
+            WhisperEngine::unloaded(
+                &whisper_path,
+                &config.stt.language,
+                config.stt.n_threads,
+                config.stt.use_gpu,
+                &config.stt.gpu_backend,
+                config.stt.gpu_device,
+                config.stt.flash_attn,
+            )
+        };
+        let engine = if whisper_present {
+            match WhisperEngine::new_with_gpu_options(
+                &whisper_path,
+                &config.stt.language,
+                config.stt.n_threads,
+                config.stt.use_gpu,
+                &config.stt.gpu_backend,
+                config.stt.gpu_device,
+                config.stt.flash_attn,
+            ) {
+                Ok(engine) => engine,
+                Err(e) => {
+                    tracing::error!("Chargement de Whisper impossible : {e}");
+                    startup_notice = Some(format!(
+                        "Whisper n'a pas pu être chargé ({e}). Choisissez un autre modèle dans l'onglet Modèles."
+                    ));
+                    unloaded()
+                }
+            }
+        } else {
+            unloaded()
+        };
+        let whisper_engine = Arc::new(tokio::sync::Mutex::new(engine));
         stt::register_atexit_whisper_cleanup(&whisper_engine);
 
         let mut translation = TranslationService::new(
@@ -386,7 +444,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         let (event_tx, _) = broadcast::channel::<PipelineEvent>(256);
         let (rms_tx, rms_rx) = watch::channel(0.0f32);
-        let (audio_tx, audio_rx) = mpsc::unbounded_channel::<Vec<f32>>();
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel::<AudioChunk>();
         let is_recording = Arc::new(AtomicBool::new(true));
 
         let default_device_name = AudioDeviceManager::list_input_devices()
@@ -395,12 +453,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .map(|d| d.name)
             .unwrap_or_else(|| "Default Audio Device".into());
 
-        let (audio_capture, source_rate) = match &args.input_wav {
-            Some(path) => (None, spawn_wav_input(path, audio_tx, rms_tx)?),
+        // A missing microphone is not fatal: the interface shows the error and the
+        // user can pick another source.
+        let audio_capture = match &args.input_wav {
+            Some(path) => {
+                spawn_wav_input(path, audio_tx, rms_tx)?;
+                None
+            }
             None => {
-                let capture = AudioCapture::start(config.audio.device_name.as_deref(), audio_tx, Some(rms_tx))?;
-                let rate = capture.source_rate();
-                (Some(capture), rate)
+                let hub = CaptureHub::start(config::MAIN_SOURCE_ID, audio_tx, rms_tx);
+                hub.apply(config.audio.capture_specs());
+                Some(hub)
             }
         };
 
@@ -417,6 +480,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             );
         }
         let desired_port = config.server.port;
+        // The port actually used. A fallback port is not saved, so the OBS link keeps
+        // working once the configured port is free again.
+        let mut bound_port = desired_port;
         let mut bound_listener = None;
         for offset in 0..=10u16 {
             let Some(candidate_port) = desired_port.checked_add(offset) else { break };
@@ -429,7 +495,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             desired_port,
                             candidate_port
                         );
-                        config.server.port = candidate_port;
+                        bound_port = candidate_port;
                     }
                     bound_listener = Some((listener, candidate_addr));
                     break;
@@ -442,7 +508,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
 
-        let app_state = AppState::new(
+        let mut app_state = AppState::new(
             event_tx,
             rms_rx,
             is_recording,
@@ -451,9 +517,24 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             whisper_engine,
             download_status,
             translation_service,
+            audio_capture.clone(),
         );
+        app_state.http_port = bound_port;
+        if let Some(notice) = startup_notice {
+            app_state.set_engine_message(notice);
+        }
+        if !whisper_present
+            && config.stt.engine_type == ENGINE_WHISPER
+            && let Some(meta) = whisper_meta.clone()
+        {
+            let state = app_state.clone();
+            tokio::spawn(async move {
+                let outcome = state.activate_model(&meta.id, None, None).await;
+                state.set_engine_message(outcome.message);
+            });
+        }
 
-        pipeline::spawn(app_state.clone(), audio_rx, source_rate);
+        pipeline::spawn(app_state.clone(), audio_rx);
         {
             let state = app_state.clone();
             tokio::spawn(async move { state.restore_engine_on_startup().await });
